@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import journal
 from chain import LendingChain, WalletLocked, explain, is_chain_error
+from rpc_reads import RpcBusy, throttle_delay
 
 STATIC = Path(__file__).resolve().parent / "static"
 chain = LendingChain()
@@ -84,6 +86,7 @@ class TradeBody(BaseModel):
     action: str
     netuid: int = Field(ge=1, le=65535)
     amount: str | None = None
+    hotkey: str | None = Field(default=None, max_length=64)
     tolerance: float = Field(default=0.05, gt=0, le=0.5)
     confirm: bool = Field(default=False, strict=True)
 
@@ -92,6 +95,7 @@ class SubmitBody(TradeBody):
     wallet: str
     address: str
     network: str
+    max_collateral_alpha: str | None = Field(default=None, max_length=32)
 
 
 class QuickShortBody(BaseModel):
@@ -123,9 +127,20 @@ async def shutdown() -> None:
     await chain.stop()
 
 
-def _fail(exc: Exception) -> HTTPException:
+def _fail(exc: Exception, *, submitting: bool = False) -> HTTPException:
     if isinstance(exc, WalletLocked):
         return HTTPException(status_code=423, detail=str(exc))
+    delay = throttle_delay(exc)
+    if delay is not None:
+        # 交易接口受到限制也要让后台让路，但绝不重试提交。
+        if not isinstance(exc, RpcBusy):
+            reader = chain._readers.get(chain.network)
+            if reader:
+                reader.slow_down(delay)
+        if submitting:
+            # 不向提交请求附加 Retry-After，避免调用方误把提交当作可重试查询。
+            return HTTPException(status_code=502, detail="节点限流，交易结果待核实。请先查仓位和链上记录，不要重复提交。")
+        return HTTPException(status_code=429, detail="节点繁忙，请稍后重试。", headers={"Retry-After": str(math.ceil(delay))})
     status = 400 if is_chain_error(exc) else 500
     return HTTPException(status_code=status, detail=explain(exc))
 
@@ -156,25 +171,35 @@ async def positions():
 
 
 @app.get("/api/market")
-async def market(netuid: int):
+async def market(netuid: int, collateral: bool = False):
     try:
-        return await chain.market(netuid)
+        return await chain.market(netuid, collateral)
+    except Exception as exc:
+        raise _fail(exc) from exc
+
+
+@app.get("/api/long-capacity")
+async def long_capacity(netuid: int, hotkey: str):
+    try:
+        return await chain.long_capacity(netuid, hotkey)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="额度测算超时，可直接输入金额报价。") from exc
     except Exception as exc:
         raise _fail(exc) from exc
 
 
 @app.get("/api/markets")
-async def markets():
+async def markets(refresh: bool = False):
     try:
-        return await chain.markets()
+        return await chain.markets(refresh=refresh)
     except Exception as exc:
         raise _fail(exc) from exc
 
 
 @app.get("/api/open-shorts")
-async def open_shorts():
+async def open_shorts(index_only: bool = False):
     try:
-        return await chain.open_shorts()
+        return await chain.open_shorts(index_only=index_only)
     except Exception as exc:
         raise _fail(exc) from exc
 
@@ -275,9 +300,9 @@ async def remove_wallet(body: WalletBody):
 @app.get("/api/my-shorts")
 async def my_shorts():
     try:
-        return await asyncio.wait_for(chain.my_shorts(), timeout=20)
+        return await asyncio.wait_for(chain.positions(personal=True), timeout=20)
     except asyncio.TimeoutError as exc:
-        raise HTTPException(status_code=504, detail="空单查询超时，请刷新重试。") from exc
+        raise HTTPException(status_code=504, detail="持仓查询超时，请刷新重试。") from exc
     except Exception as exc:
         raise _fail(exc) from exc
 
@@ -299,7 +324,7 @@ async def submit_short_close(body: QuickConfirmBody, request: Request):
     try:
         return await chain.submit_short_close(body.token, _authorization(request))
     except Exception as exc:
-        raise _fail(exc) from exc
+        raise _fail(exc, submitting=True) from exc
 
 
 @app.post("/api/quick-short/preview")
@@ -321,13 +346,13 @@ async def quick_short_submit(body: QuickConfirmBody, request: Request):
     try:
         return await chain.submit_quick_short(body.token, _authorization(request))
     except Exception as exc:
-        raise _fail(exc) from exc
+        raise _fail(exc, submitting=True) from exc
 
 
 @app.post("/api/preview")
 async def preview(body: TradeBody):
     try:
-        return await chain.preview(body.side, body.action, body.netuid, body.amount, body.tolerance)
+        return await chain.preview(body.side, body.action, body.netuid, body.amount, body.tolerance, body.hotkey)
     except Exception as exc:
         raise _fail(exc) from exc
 
@@ -339,9 +364,10 @@ async def submit(body: SubmitBody, request: Request):
     if (body.wallet, body.address, body.network) != (chain.wallet_name, chain.address, chain.network):
         raise HTTPException(status_code=409, detail="钱包或网络已变化，请重新报价。")
     try:
-        return await chain.submit(body.side, body.action, body.netuid, body.amount, body.tolerance, _authorization(request))
+        return await chain.submit(body.side, body.action, body.netuid, body.amount, body.tolerance,
+                                  _authorization(request), body.hotkey, body.max_collateral_alpha)
     except Exception as exc:
-        raise _fail(exc) from exc
+        raise _fail(exc, submitting=True) from exc
 
 
 @app.get("/")

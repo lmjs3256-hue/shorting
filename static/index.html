@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>借贷</title>
-  <link rel="stylesheet" href="/static/app.css?v=39" />
+  <link rel="stylesheet" href="/static/app.css?v=46" />
 </head>
 <body>
   <aside class="sidebar">
@@ -12,8 +12,10 @@
       <span class="lamp"></span>
       <span id="conn-text">主网 · 连接中</span>
     </div>
+    <span id="rpc-note" class="hint" role="status" hidden></span>
     <p class="eyebrow" id="wallet-label">开仓地址</p>
     <strong class="brand">借贷</strong>
+    <button type="button" id="panel-show" class="ghost wallet-btn">交易窗口</button>
     <label class="wallet-field">当前钱包
       <select id="wallet-select"></select>
     </label>
@@ -30,7 +32,7 @@
     <p class="hint" id="net-note"></p>
     <nav>
       <button type="button" class="nav is-on" data-nav="trade">开仓</button>
-      <button type="button" class="nav" data-nav="mine">我的空单</button>
+      <button type="button" class="nav" data-nav="mine">我的仓位</button>
       <button type="button" class="nav" data-nav="opens">未平仓</button>
       <button type="button" class="nav" data-nav="closes">已平仓</button>
       <button type="button" class="nav" data-nav="subnets">可交易子网</button>
@@ -38,65 +40,21 @@
     </nav>
   </aside>
 
-  <div class="workspace">
+  <div class="workspace" id="workspace">
     <section data-page="trade">
       <div class="toolbar">
         <h1>开仓</h1>
         <div id="stats" class="metrics"></div>
         <div class="switches" id="switches"></div>
       </div>
-      <section class="card order quick-short">
-        <form id="quick-form" class="order-bar">
-          <h2>快速开空抢额</h2>
-          <label class="field sn">子网编号
-            <input id="quick-netuid" type="text" inputmode="numeric" placeholder="如 28" autocomplete="off" required />
-          </label>
-          <label class="field">目标敞口（TAO）
-            <input id="quick-exposure" type="text" inputmode="decimal" value="10" autocomplete="off" required />
-          </label>
-          <div class="quick-options">
-            <label><input type="checkbox" id="quick-shrink" autocomplete="off" /> 额度不足自动缩单</label>
-            <label><input type="checkbox" id="quick-retry" autocomplete="off" /> 等额度 · 每 5 秒重查，最多 24 次</label>
-          </div>
-          <button type="submit" class="ghost">刷新报价</button>
-          <button type="button" id="quick-stop" class="ghost" hidden>停止等待</button>
-          <button type="button" id="quick-confirm" hidden>确认开空</button>
-        </form>
-        <p id="quick-info" class="hint" role="status">输入编号自动报价，回车刷新。10 TAO 是敞口，另需抵押；确认后单次加密提交。</p>
-      </section>
-      <section class="card order">
-        <form id="trade" class="order-bar">
-          <label class="field sn">子网
-            <input id="netuid" type="number" min="1" value="1" required />
-          </label>
-          <div class="sides" id="sides">
-            <button type="button" class="pick is-on" data-side="short">做空</button>
-            <button type="button" class="pick" data-side="borrow">借贷</button>
-            <button type="button" class="pick" data-side="long">做多</button>
-          </div>
-          <label class="field" id="amount-label"><span id="amount-name">卖出 alpha</span>
-            <input id="amount" type="text" inputmode="decimal" value="12000" required />
-          </label>
-          <label class="field" id="exposure-label">TAO 敞口
-            <input id="exposure" type="text" inputmode="decimal" placeholder="按现价" />
-          </label>
-          <div class="row actions">
-            <button type="button" id="quote-btn">看报价</button>
-            <button type="button" id="market-btn" class="ghost">刷新价格</button>
-          </div>
-        </form>
-        <p class="hint" id="amount-hint">敞口按当前价格估算。上链按 alpha 数量，平仓只能整笔。</p>
-        <div id="market" class="strip"></div>
-        <div id="quote" class="strip"></div>
-        <p id="message" class="message"></p>
-      </section>
+      <div id="order-home" class="order-slot" aria-hidden="true"></div>
       <section class="card">
         <div class="card-head">
           <h2>盈亏总览</h2>
           <span>每 8 秒刷新 · 按现在平仓估算</span>
         </div>
         <div id="pnl-overview" class="overview"></div>
-        <h3 class="chart-title">各子网开仓盈亏</h3>
+        <div class="top"><h3 class="chart-title">各子网开仓盈亏</h3><div class="filters" data-filters="trade"></div></div>
         <div class="table-wrap">
           <table class="positions">
             <thead>
@@ -121,12 +79,11 @@
     </section>
 
     <section data-page="mine" class="records-page" hidden>
+      <div class="records-heading">
       <header class="top">
-        <h1>我的空单</h1>
+        <h1>我的仓位</h1>
         <div class="records-tools">
-          <label class="filter-field">子网编号
-            <input id="mine-filter" type="text" inputmode="numeric" placeholder="全部" />
-          </label>
+          <div class="filters" data-filters="mine"></div>
           <span id="mine-update" class="records-update" role="status"></span>
           <button type="button" id="mine-refresh" class="ghost records-refresh">刷新</button>
         </div>
@@ -137,14 +94,16 @@
         <span id="mine-status" role="status"></span>
       </div>
       <p id="mine-message" class="message" role="status"></p>
+      </div>
+      <div class="records-stack">
       <section class="card order">
-        <div class="card-head"><h2>未平空单</h2><span>每 8 秒刷新 · 金额单位 TAO · 盈亏按当前抵押估算</span></div>
-        <nav id="mine-open-pager" class="pager" aria-label="未平空单分页" hidden></nav>
+        <div class="card-head"><h2>未平仓</h2><span>每 8 秒刷新 · 无标记为 TAO · 多单和借贷在开仓页加密平仓</span></div>
+        <nav id="mine-open-pager" class="pager" aria-label="我的未平仓分页" hidden></nav>
         <div class="table-wrap">
           <table class="my-shorts mine-live">
             <thead><tr>
               <th class="c-index">序号</th>
-              <th>子网</th><th>开仓区块</th><th>数量 α</th><th>开空价</th><th>现价</th>
+              <th>方向</th><th>子网</th><th>开仓区块</th><th>数量</th><th>开仓价</th><th>现价</th>
               <th>敞口</th><th>抵押</th><th>预计退回</th><th>预计盈亏</th><th>自动结束</th><th>操作</th>
             </tr></thead>
             <tbody id="mine-open"></tbody>
@@ -152,30 +111,26 @@
         </div>
       </section>
       <section class="card">
-        <div class="card-head"><h2>已平空单</h2><span id="mine-scan"></span></div>
-        <nav id="mine-closed-pager" class="pager" aria-label="已平空单分页" hidden></nav>
+        <div class="card-head"><h2>已平仓</h2><span id="mine-scan"></span></div>
+        <nav id="mine-closed-pager" class="pager" aria-label="我的已平仓分页" hidden></nav>
         <div class="table-wrap">
           <table class="my-shorts mine-history">
             <thead><tr>
               <th class="c-index">序号</th>
-              <th>子网</th><th>平仓时间</th><th>方式</th><th>数量 α</th><th>开空价</th><th>平仓价</th><th>退回</th><th>盈亏</th>
+              <th>方向</th><th>子网</th><th>平仓时间</th><th>方式</th><th>数量 α</th><th>开仓价</th><th>平仓价</th><th>退回</th><th>盈亏</th>
             </tr></thead>
             <tbody id="mine-closed"></tbody>
           </table>
         </div>
       </section>
+      </div>
     </section>
 
     <section data-page="opens" class="records-page" hidden>
       <header class="top">
         <h1>未平仓</h1>
         <div class="records-tools">
-          <label class="filter-field">子网
-            <input id="filter-netuid" type="text" inputmode="numeric" placeholder="编号" />
-          </label>
-          <label class="filter-field">地址后四位
-            <input id="filter-addr" type="text" maxlength="4" placeholder="后四位" />
-          </label>
+          <div class="filters" data-filters="opens"></div>
           <span id="opens-update" class="records-update" role="status"></span>
           <button type="button" id="opens-refresh" class="ghost records-refresh">刷新</button>
         </div>
@@ -192,8 +147,8 @@
                 <th class="c-px">价格</th>
                 <th class="c-addr">地址</th>
                 <th class="c-qty">数量</th>
-                <th class="sortable c-amt" data-sort="proceeds_tao">开空额度</th>
-                <th class="c-entry">开空价格</th>
+                <th class="sortable c-amt" data-sort="proceeds_tao">开仓额度</th>
+                <th class="c-entry">开仓价格</th>
                 <th class="c-col">抵押</th>
                 <th class="sortable c-room" data-sort="room_tao">剩余额度</th>
                 <th class="sortable c-pnl" data-sort="pnl_tao">盈亏</th>
@@ -207,20 +162,15 @@
     </section>
 
     <section data-page="closes" class="records-page" hidden>
+      <div class="records-heading">
       <header class="top">
         <h1>已平仓</h1>
       </header>
       <p class="hint" id="closes-note">按平仓时间从新到旧。子网编号要完全一致，地址填后四位。</p>
+      </div>
       <section class="card closes-card">
         <div class="card-head">
-          <div class="row">
-            <label class="filter-field">子网编号
-              <input id="close-filter-netuid" type="text" inputmode="numeric" placeholder="如 28" />
-            </label>
-            <label class="filter-field">地址后四位
-              <input id="close-filter-addr" type="text" maxlength="4" placeholder="后四位" />
-            </label>
-          </div>
+          <div class="filters" data-filters="closes"></div>
           <div class="records-tools">
             <span id="closes-update" class="records-update" role="status"></span>
             <button type="button" id="closes-refresh" class="ghost records-refresh">刷新</button>
@@ -239,7 +189,7 @@
                 <th class="c-addr">地址</th>
                 <th class="c-qty">数量</th>
                 <th class="c-back">退回</th>
-                <th class="sortable c-px" data-sort="entry_price">开空价格</th>
+                <th class="sortable c-px" data-sort="entry_price">开仓价格</th>
                 <th class="sortable c-px" data-sort="close_price">平仓价格</th>
                 <th class="sortable c-pnl" data-sort="pnl_tao">盈亏</th>
               </tr>
@@ -250,34 +200,41 @@
       </section>
     </section>
 
-    <section data-page="subnets" hidden>
-      <header class="top"><h1>可交易子网</h1></header>
-      <section class="card">
-        <div class="card-head">
-          <input id="filter" type="text" placeholder="筛选编号或名称" />
-          <button type="button" id="scan-btn" class="ghost">刷新列表</button>
+    <section data-page="subnets" class="records-page" hidden>
+      <header class="top">
+        <h1>可交易子网</h1>
+        <div class="records-tools">
+          <div class="filters" data-filters="subnets"></div>
+          <span id="subnets-update" class="records-update" role="status"></span>
+          <button type="button" id="subnets-refresh" class="ghost records-refresh">刷新</button>
         </div>
+      </header>
+      <section class="card">
+        <nav id="subnets-pager" class="pager" aria-label="可交易子网分页" hidden></nav>
         <div class="table-wrap">
-          <table>
+          <table class="subnets">
             <thead>
               <tr>
-                <th>子网</th>
-                <th>alpha 价格</th>
-                <th>池内 TAO</th>
-                <th>做空年化</th>
-                <th>还能做空</th>
-                <th>借贷年化</th>
-                <th>还能借</th>
+                <th class="c-index">序号</th>
+                <th class="sortable c-net" data-sort="netuid">子网</th>
+                <th class="sortable" data-sort="spot_price">α 价格</th>
+                <th class="sortable" data-sort="pool_tao">池内 TAO</th>
+                <th class="sortable" data-sort="short_base_rate_bps">做空年化</th>
+                <th class="sortable" data-sort="short_room_tao">还能做空 ↓</th>
+                <th class="sortable" data-sort="long_base_rate_bps">做多年化</th>
+                <th class="sortable" data-sort="long_room_tao">还能做多</th>
               </tr>
             </thead>
             <tbody id="markets"></tbody>
           </table>
         </div>
+        <p class="hint">方向筛选显示有剩余额度的子网，地址匹配该方向的未平仓持有人。额度单位 TAO，做多和借贷共用额度。点子网只带入编号。</p>
       </section>
     </section>
 
     <section data-page="history" hidden>
-      <header class="top"><h1>记录</h1></header>
+      <header class="top"><h1>记录</h1><div class="filters" data-filters="history"></div></header>
+      <p class="hint">本机最近 30 条操作 · 旧记录未保存地址，筛选地址时不计入。</p>
       <section class="card">
         <div id="history" class="stack"></div>
       </section>
@@ -357,7 +314,80 @@
       </div>
     </form>
   </dialog>
+  <div id="order-panel" class="order-float" role="dialog" aria-labelledby="dock-title">
+    <header class="dock-heading" id="dock-drag">
+      <div class="dock-title">
+        <h2 id="dock-title">交易面板</h2>
+        <span id="dock-network"></span>
+        <button type="button" id="dock-wallet" class="copy record-copy" hidden></button>
+        <button type="button" id="panel-pop" class="ghost dock-tool" title="移到独立窗口，可拖到桌面任意位置">移到桌面</button>
+        <button type="button" id="panel-focus" class="ghost dock-tool" title="唤起交易窗口" hidden>定位</button>
+        <button type="button" id="panel-hide" class="ghost dock-tool" title="收回到本页">收回</button>
+      </div>
+      <div id="dock-actions" class="sides" role="group" aria-label="开仓或平仓">
+        <button type="button" class="pick is-on" data-action="open">开仓</button>
+        <button type="button" class="pick" data-action="close">平仓</button>
+      </div>
+      <div id="dock-sides" class="sides" role="group" aria-label="交易方向">
+        <button type="button" class="pick is-on" data-side="short">做空</button>
+        <button type="button" class="pick" data-side="long">做多</button>
+        <button type="button" class="pick" data-side="borrow">借贷</button>
+      </div>
+    </header>
+    <section class="card order quick-short" id="quick-card">
+      <form id="quick-form" class="order-bar">
+        <h2>快速开空抢额</h2>
+        <label class="field sn">子网编号
+          <input id="quick-netuid" type="text" inputmode="numeric" placeholder="如 28" autocomplete="off" required />
+        </label>
+        <label class="field">目标敞口（TAO）
+          <input id="quick-exposure" type="text" inputmode="decimal" value="10" autocomplete="off" required />
+        </label>
+        <div class="quick-options">
+          <label><input type="checkbox" id="quick-shrink" autocomplete="off" /> 额度不足自动缩单</label>
+          <label><input type="checkbox" id="quick-retry" autocomplete="off" /> 等额度 · 每 5 秒重查，最多 24 次</label>
+        </div>
+        <button type="submit" class="ghost">刷新报价</button>
+        <button type="button" id="quick-stop" class="ghost" hidden>停止等待</button>
+        <p id="quick-info" class="hint" role="status">输入编号自动报价，回车刷新。10 TAO 是敞口，另需抵押；确认后单次加密提交。</p>
+        <button type="button" id="quick-confirm" hidden>确认开空</button>
+      </form>
+    </section>
+    <section class="card order" id="standard-card">
+      <form id="trade" class="order-bar">
+        <label class="field sn">子网
+          <input id="netuid" type="number" min="1" max="65535" value="1" placeholder="如 28" required />
+        </label>
+        <div class="sides" id="sides">
+          <button type="button" class="pick is-on" data-side="short">做空</button>
+          <button type="button" class="pick" data-side="borrow">借贷</button>
+          <button type="button" class="pick" data-side="long">做多</button>
+        </div>
+        <label class="field" id="amount-label"><span id="amount-name">卖出 α</span>
+          <input id="amount" type="text" inputmode="decimal" value="12000" required />
+        </label>
+        <label class="field" id="exposure-label">TAO 敞口
+          <input id="exposure" type="text" inputmode="decimal" placeholder="按现价" />
+        </label>
+        <div class="row actions">
+          <button type="button" id="quote-btn">看报价</button>
+          <button type="button" id="market-btn" class="ghost">刷新价格</button>
+        </div>
+      </form>
+      <p class="hint" id="amount-hint">敞口按当前价格估算。上链按 alpha 数量，平仓只能整笔。</p>
+      <div id="long-tools" hidden>
+        <label class="filter-field">抵押热键 · 单笔可用
+          <select id="long-hotkey"></select>
+        </label>
+        <button type="button" id="long-max" class="ghost">测算最大做多</button>
+        <span id="long-capacity" role="status"></span>
+      </div>
+      <div id="market" class="strip"></div>
+      <div id="quote" class="strip"></div>
+    </section>
+    <p id="message" class="message" role="status"></p>
+  </div>
   <div id="copy-notice" role="status" aria-live="polite" hidden></div>
-  <script src="/static/app.js?v=39"></script>
+  <script src="/static/app.js?v=46"></script>
 </body>
 </html>

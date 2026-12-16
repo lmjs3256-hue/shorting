@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -20,17 +21,20 @@ from bittensor.intents.lending import (
     OpenBuyLong,
     OpenLong,
     OpenShort,
+    collateral_less_cushion,
 )
 from bittensor.result import BittensorError, ChainError
 from bittensor.signing import Signer
 
 import journal
+from rpc_reads import BackgroundReads, RpcBusy, collect, throttle_delay
 
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
 WALLET_NAME = DEFAULT_WALLET
 QUICK_QUOTE_SECONDS = 15
+MAIN_ENDPOINTS = ("finney", "wss://lite.chain.opentensor.ai:443", "wss://lite.sub.latent.to:443")
 UNLOCK_MINUTES = (0, 5, 15, 60, 480)
 
 
@@ -312,6 +316,8 @@ PREVIEW_LABEL = {
     "repay_alpha_sold": "还债卖掉的 alpha",
     "collateral_returned_alpha": "退回质押的 alpha",
     "bought_alpha": "借来的 TAO 买到的 alpha",
+    "min_alpha_out": "最少买到 α",
+    "lifted_alpha": "池中取出 α",
 }
 
 # 链上平仓事件。主动是持有人自己关，强制是抵押被利息扣光，到期是到了期限由链关掉。
@@ -330,7 +336,7 @@ CLOSE_EVENTS = {
     "LongSettledOnDissolution": ("borrow", "dissolution", "", "refund", "tao", ""),
 }
 CLOSE_LOOKBACK = 80_000
-CLOSE_BATCH = 48
+CLOSE_BATCH = 12
 
 
 class _ScanPruned(Exception):
@@ -458,11 +464,76 @@ def _num(value: Any) -> Decimal:
     return Decimal(str(value))
 
 
+def _stake_error(text: str) -> str:
+    match = re.search(
+        r"(?:the )?stake on (\w+) on netuid (\d+) is ([0-9,]+(?:\.[0-9]+)?)[^;]*; "
+        r"it cannot lock ([0-9,]+(?:\.[0-9]+)?)", text
+    )
+    if not match:
+        return ""
+    key, subnet, stake, need = match.groups()
+    return _shortfall(int(subnet), key, Decimal(stake.replace(",", "")), Decimal(need.replace(",", "")))
+
+
+def _shortfall(netuid, key, available, required):
+    return (f"SN{netuid} 抵押不足：热键 {_short_ss58(key)} 可用 {available:,f} α，"
+            f"需锁定 {required:,f} α，还差 {required - available:,f} α。"
+            "不能用钱包里的 TAO 或其他热键的质押抵扣。")
+
+
 def explain(exc: Exception) -> str:
+    if throttle_delay(exc) is not None:
+        return "节点繁忙，查询暂时受限，请稍后重试。"
     name = getattr(exc, "name", None)
     hint = ERROR_HINT.get(name or "", "")
     text = str(exc).strip() or exc.__class__.__name__
-    return f"{hint} {text}".strip()
+    return _stake_error(text) or f"{hint} {text}".strip()
+
+
+async def _stake_options(view, address: str, netuid: int) -> dict:
+    positions = await view.staking.stake_for_coldkey(address)
+    rows = sorted((r for r in positions if r.netuid == netuid and r.coldkey == address and r.stake.rao > 0),
+                  key=lambda r: r.stake.rao, reverse=True)
+    total = sum((r.stake.rao for r in rows), 0)
+    # 可用量是整个子网的上限，实际开仓又只能锁一个热键，不能把多笔相加。
+    available = 0
+    if total:
+        limits = await view.staking.stake_availability(address, netuid)
+        if limits["total"].rao != total:
+            raise BittensorError("质押明细与子网总量不一致，请刷新后核对。")
+        available = limits["available"].rao
+    return {
+        "staked_alpha": _amount(total, netuid, "alpha"),
+        "available_alpha": _amount(available, netuid, "alpha"),
+        "stakes": [{"hotkey": r.hotkey, "stake": plain(r.stake),
+                    "available": _amount(min(available, r.stake.rao), netuid, "alpha")} for r in rows],
+    }
+
+
+async def _long_capacity(view, netuid: int, available: int) -> str:
+    """仅按需估算。固定区块，按 0.01 TAO 向下取整，预留与开仓一致的 5% 缓冲。"""
+    if available <= 0:
+        return "0"
+    market = await view.lending.lending_market(netuid)
+    if not market or market["is_dissolving"]:
+        return "0"
+    params = await view.lending.lending_params()
+    if not params["buy_longing_enabled"]:
+        return "0"
+    unit = 10_000_000
+    collateral = Balance.from_rao(collateral_less_cushion(available, 0.05), netuid).decimal
+    lo = max(1, (params["lending"]["min_notional_tao"].rao + unit - 1) // unit)
+    hi = market["long_room_tao"].rao // unit
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        quote = await view.lending.quote_open_buy_long(netuid, Decimal(mid) / 100, collateral)
+        if quote["covered"]:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return _amount(best * unit, 0, "tao")
 
 
 def _intent(side: str, action: str, netuid: int, amount: str | None, hotkey: str, tolerance: float):
@@ -495,12 +566,15 @@ class LendingChain:
         self.network = "finney"
         self.clients: dict[str, Client] = {}
         self.writers: dict[str, Client] = {}
+        self._readers: dict[str, BackgroundReads] = {}
+        self._names_at: dict[str, float] = {}
         self.write_lock = asyncio.Lock()
         self._quick_quote: QuickShortQuote | None = None
         self._close_quote: ShortCloseQuote | None = None
         self._names: dict[str, dict] = {}
         self._markets: dict[str, dict] = {}
         self._markets_at: dict[str, float] = {}
+        self._market_locks: dict[str, asyncio.Lock] = {}
         self._index_task: asyncio.Task | None = None
         self._seeded: set[str] = set()
         self._index_lock = asyncio.Lock()
@@ -768,11 +842,7 @@ class LendingChain:
         if network in self.clients:
             self.writers[network] = self.clients[network]
             return
-        endpoints = (
-            ["finney", "wss://lite.chain.opentensor.ai:443", "wss://lite.sub.latent.to:443"]
-            if network == "finney"
-            else ["test"]
-        )
+        endpoints = MAIN_ENDPOINTS if network == "finney" else ("test",)
         last: Exception | None = None
         for index, endpoint in enumerate(endpoints):
             if index:
@@ -789,6 +859,9 @@ class LendingChain:
                 continue
             self.clients[network] = client
             self.writers[network] = client
+            self._readers[network] = BackgroundReads(
+                client, self.write_lock, tuple(url for url in endpoints if url != endpoint),
+            )
             return
         detail = str(last) if last else "没有可用节点"
         if network == "finney":
@@ -816,6 +889,8 @@ class LendingChain:
                 await self._index_task
             except asyncio.CancelledError:
                 pass
+        for reader in self._readers.values():
+            await reader.close()
         seen: set[int] = set()
         for client in (*self.clients.values(), *self.writers.values()):
             if id(client) in seen:
@@ -853,15 +928,16 @@ class LendingChain:
             return ""
 
     async def status(self, token: str = "") -> dict:
-        client = self.read
-        assert client is not None
+        network, wallet, address = self.network, self.wallet, self.address
+        reader = self._readers[network]
+        warning = ""
         # 链上 RPC 卡住时不能拖死整站，否则导入后的刷新会一直转圈。
         try:
             balance, block, params = await asyncio.wait_for(
-                asyncio.gather(
-                    client.balances.get(self.address),
-                    client._substrate.block_number(),
-                    client.lending.lending_params(),
+                collect(
+                    reader.call(lambda c: c.balances.get(address)),
+                    reader.call(lambda c: c._substrate.block_number()),
+                    reader.call(lambda c: c.lending.lending_params()),
                 ),
                 timeout=12,
             )
@@ -871,13 +947,18 @@ class LendingChain:
             borrowing = params["longing_enabled"]
             longing = params["buy_longing_enabled"]
             min_notional = params["lending"]["min_notional_tao"]
-        except Exception:
+        except Exception as exc:
+            warning = str(exc) if isinstance(exc, RpcBusy) else "钱包状态暂未更新，稍后自动重查。"
             free_tao = None
             block = None
             shorting = borrowing = longing = None
             min_notional = None
+        if self.network != network or self.wallet is not wallet:
+            raise BittensorError("网络或钱包已切换，请重新刷新。")
         return {
-            "network": self.network,
+            "network": network,
+            "rpc_warning": warning,
+            "backup_reads": reader.backup is not None,
             "read_only": False,
             "wallet": self.wallet_name,
             "address": self.address,
@@ -893,69 +974,125 @@ class LendingChain:
             "block_seconds": 12,
         }
 
-    async def market(self, netuid: int) -> dict:
-        client = self.read
-        assert client is not None
-        market, stake = await asyncio.gather(
-            client.lending.lending_market(netuid),
-            client.staking.stake(self.address, self.hotkey, netuid),
-        )
+    async def market(self, netuid: int, collateral: bool = False) -> dict:
+        network, wallet, address, hotkey = self.network, self.wallet, self.address, self.hotkey
+        reader = self._readers[network]
+        if collateral:
+            view = await reader.call(lambda c: c.at())
+            market, options = await collect(
+                reader.call(lambda _: view.lending.lending_market(netuid)),
+                reader.call(lambda _: _stake_options(view, address, netuid)),
+            )
+        else:
+            market, stake = await collect(
+                reader.call(lambda c: c.lending.lending_market(netuid)),
+                reader.call(lambda c: c.staking.stake(address, hotkey, netuid)),
+            )
+            options = {"staked_alpha": plain(stake)}
+        if network != self.network or wallet is not self.wallet:
+            raise BittensorError("网络或钱包已切换，请重新刷新。")
         if market is None:
             raise BittensorError(f"子网 {netuid} 不存在。")
         body = plain(market)
-        body["staked_alpha"] = plain(stake)
+        body.update(options, network=network, wallet=self.wallet_name, address=address, hotkey=hotkey)
         names = self._names.get(self.network, {})
         body["name"] = names.get(netuid) or names.get(str(netuid)) or ""
         return body
 
-    async def markets(self) -> dict:
-        now = asyncio.get_event_loop().time()
-        cached = self._markets.get(self.network)
-        if cached is not None and now - self._markets_at.get(self.network, 0) < 45:
-            return cached
-        client = self.read
-        names = plain(await client.subnets.subnet_names())
-        current = self._names.setdefault(self.network, {})
+    async def long_capacity(self, netuid: int, hotkey: str) -> dict:
+        network, wallet, address = self.network, self.wallet, self.address
+
+        async def estimate(client):
+            view = await client.at()
+            options = await _stake_options(view, address, netuid)
+            chosen = next((r for r in options["stakes"] if r["hotkey"] == hotkey), None)
+            if not chosen:
+                raise BittensorError("所选热键没有该子网质押，请刷新价格。")
+            available = int(Decimal(chosen["available"]) * 10**9)
+            return await _long_capacity(view, netuid, available)
+
+        maximum = await asyncio.wait_for(self._readers[network].call(estimate), timeout=25)
+        if network != self.network or wallet is not self.wallet:
+            raise BittensorError("网络或钱包已切换，请重新测算。")
+        return {"network": network, "wallet": self.wallet_name, "address": address,
+                "hotkey": hotkey, "netuid": netuid, "maximum_tao": maximum}
+
+    async def markets(self, refresh: bool = False) -> dict:
+        network = self.network
+        previous = self._markets.get(network)
+        # 同一网络的并发刷新合并；手动刷新不复用点击前的旧缓存。
+        async with self._market_locks.setdefault(network, asyncio.Lock()):
+            cached = self._markets.get(network)
+            age = time.monotonic() - self._markets_at.get(network, 0)
+            if cached is not None and (cached is not previous or (not refresh and age < 45)):
+                return cached
+            return await self._scan_markets(network)
+
+    async def _scan_markets(self, network: str) -> dict:
+        reader = self._readers[network]
+        names = plain(await reader.call(lambda c: c.subnets.subnet_names()))
+        params = plain(await reader.call(lambda c: c.lending.lending_params()))
+        current = self._names.setdefault(network, {})
         for key, value in names.items():
-            current.setdefault(int(key), value)
-        netuids = sorted(self._names[self.network])
-        semaphore = asyncio.Semaphore(8)
+            current[int(key)] = value
+        netuids = sorted(current)
+        semaphore = asyncio.Semaphore(2)
 
         async def one(netuid: int):
             async with semaphore:
-                try:
-                    market = await client.lending.lending_market(netuid)
-                except Exception:
-                    return None
+                market = await reader.call(lambda c: c.lending.lending_market(netuid))
             if not market:
                 return None
             row = plain(market)
             if _num(row.get("pool_tao")) <= 0:
                 return None
-            row["name"] = self._names[self.network].get(netuid, "")
+            row["name"] = current.get(netuid, "")
             return row
 
-        rows = [row for row in await asyncio.gather(*(one(netuid) for netuid in netuids)) if row]
+        rows = [row for row in await collect(*(one(netuid) for netuid in netuids)) if row]
         rows.sort(key=lambda row: _num(row.get("short_room_tao")), reverse=True)
-        payload = {"network": self.network, "rows": rows}
-        self._markets[self.network] = payload
-        self._markets_at[self.network] = now
+        payload = {"network": network, "rows": rows, "rules": {
+            "short": params["shorting_enabled"], "long": params["buy_longing_enabled"],
+            "borrow": params["longing_enabled"], "minimum": params["lending"]["min_notional_tao"],
+        }}
+        self._markets[network] = payload
+        self._markets_at[network] = time.monotonic()
         return payload
 
-    async def positions(self) -> dict:
+    async def positions(self, *, personal: bool = False) -> dict:
         network = self.network
-        client = self.clients[network]
+        reader = self._readers[network]
+        wallet = self.wallet
         address = self.address
-        block = await client._substrate.block_number()
-        shorts, borrows, longs = await asyncio.gather(
-            client.lending.short_positions(address),
-            client.lending.long_positions(address),
-            client.lending.buy_long_positions(address),
+        block = await reader.call(lambda c: c._substrate.block_number())
+        shorts, borrows, longs = await collect(
+            reader.call(lambda c: c.lending.short_positions(address)),
+            reader.call(lambda c: c.lending.long_positions(address)),
+            reader.call(lambda c: c.lending.buy_long_positions(address)),
         )
-        short_rows = [await self._short_row(plain(row), block, client, network) for row in shorts or []]
-        borrow_rows = [await self._long_row("borrow", plain(row), block, client, network) for row in borrows or []]
-        long_rows = [await self._long_row("long", plain(row), block, client, network) for row in longs or []]
-        if self.network == network:
+        if any(rows is None for rows in (shorts, borrows, longs)):
+            raise BittensorError("持仓数据不完整，请稍后刷新。")
+        if any(row["coldkey"] != address for rows in (shorts, borrows, longs) for row in rows):
+            raise BittensorError("持仓地址不匹配，请重新查询。")
+        short_rows = await collect(*(self._short_row(plain(row), block, reader, network, use_entry=not personal)
+                                     for row in shorts))
+        borrow_rows = [await self._long_row("borrow", plain(row), block, reader, network, address) for row in borrows]
+        long_rows = [await self._long_row("long", plain(row), block, reader, network, address) for row in longs]
+        if self.network != network or self.wallet is not wallet:
+            raise BittensorError("钱包或网络已变更，请刷新持仓。")
+        if personal:
+            for row in short_rows:
+                row["entry_price"] = _unit_price(row["proceeds_tao"], row["amount_alpha"])
+                row["spot_price"] = _unit_price(row["debt_value_tao"], row["amount_alpha"])
+            scan = journal.close_scan(network)
+            return {
+                "network": network, "wallet": self.wallet_name, "address": address, "block": block,
+                "shorts": short_rows, "longs": long_rows, "borrows": borrow_rows,
+                "closed": journal.list_closes(network, limit=100, owner=address),
+                "catching_up": scan is None or not scan["done_back"],
+            }
+        # 备用节点的快照不能作为删除本机开仓记录的依据。
+        if reader.backup is None:
             self._note_missing("short", short_rows)
             self._note_missing("borrow", borrow_rows)
             self._note_missing("long", long_rows)
@@ -971,44 +1108,14 @@ class LendingChain:
             "samples": journal.samples(network),
         }
 
-    async def my_shorts(self) -> dict:
-        """只按当前钱包完整地址查空仓，不依赖全网仓位或本机下单记录。"""
-        network, wallet, address = self.network, self.wallet, self.address
-        client = self.read
-        block, positions = await asyncio.gather(
-            client._substrate.block_number(), client.lending.short_positions(address),
-        )
-        if positions is None:
-            raise BittensorError("未获取到空仓数据，请刷新重试。")
-        semaphore = asyncio.Semaphore(3)
-
-        async def one(position):
-            row = plain(position)
-            if row["coldkey"] != address:
-                raise BittensorError("空仓地址不匹配，请重新查询。")
-            async with semaphore:
-                row = await self._short_row(row, block, client, network, use_entry=False)
-            row["entry_price"] = _unit_price(row["proceeds_tao"], row["amount_alpha"])
-            row["spot_price"] = _unit_price(row["debt_value_tao"], row["amount_alpha"])
-            return row
-
-        rows = await asyncio.gather(*(one(row) for row in positions))
-        if network != self.network or wallet is not self.wallet:
-            raise BittensorError("网络或钱包已变更，请刷新空单。")
-        scan = journal.close_scan(network)
-        return {
-            "network": network, "wallet": self.wallet_name, "address": address, "block": block,
-            "shorts": sorted(rows, key=lambda row: row["opened_at"], reverse=True),
-            "closed": journal.list_closes(network, limit=100, short_owner=address),
-            "catching_up": scan is None or not scan["done_back"],
-        }
-
-    async def _short_row(self, row: dict, block: int, client: Client, network: str, *, use_entry=True) -> dict:
+    async def _short_row(self, row: dict, block: int, reader: BackgroundReads, network: str, *, use_entry=True) -> dict:
         netuid = int(row["netuid"])
         quote: dict | None = None
         quote_error = ""
         try:
-            quote = plain(await client.lending.quote_close_short(netuid, row["coldkey"]))
+            quote = plain(await reader.call(lambda c: c.lending.quote_close_short(netuid, row["coldkey"])))
+        except RpcBusy:
+            raise
         except Exception as exc:
             quote_error = explain(exc)
         refund = _num((quote or {}).get("refund_tao"))
@@ -1016,7 +1123,7 @@ class LendingChain:
         pnl = refund - collateral if quote else None
         saved = journal.entry(network, "short", netuid) if use_entry else None
         entry_pnl = None
-        if quote and saved and saved.get("collateral_tao"):
+        if quote and saved and saved.get("coldkey") == row["coldkey"] and saved.get("collateral_tao"):
             entry_pnl = refund - _num(saved["collateral_tao"])
         row.update(
             {
@@ -1032,20 +1139,22 @@ class LendingChain:
         )
         return row
 
-    async def _long_row(self, side: str, row: dict, block: int, client: Client, network: str) -> dict:
+    async def _long_row(self, side: str, row: dict, block: int, reader: BackgroundReads, network: str, address: str) -> dict:
         netuid = int(row["netuid"])
         quote = None
         quote_error = ""
         try:
             if side == "borrow":
-                quote = plain(await client.lending.quote_close_long(netuid, self.address))
+                quote = plain(await reader.call(lambda c: c.lending.quote_close_long(netuid, address)))
             else:
-                quote = plain(await client.lending.quote_close_buy_long(netuid, self.address))
+                quote = plain(await reader.call(lambda c: c.lending.quote_close_buy_long(netuid, address)))
+        except RpcBusy:
+            raise
         except Exception as exc:
             quote_error = explain(exc)
         saved = journal.entry(network, side, netuid)
         alpha_pnl = None
-        if quote and saved and saved.get("collateral_alpha"):
+        if quote and saved and saved.get("coldkey") == address and saved.get("collateral_alpha"):
             alpha_pnl = _num(quote.get("collateral_returned_alpha")) - _num(saved["collateral_alpha"])
         row.update(
             {
@@ -1067,7 +1176,8 @@ class LendingChain:
             if item["action"] != "open" or item["side"] != side or not item["success"]:
                 continue
             netuid = int(item["netuid"])
-            if netuid in live or journal.entry(self.network, side, netuid) is None:
+            if (netuid in live or item.get("coldkey") != self.address
+                    or (journal.entry(self.network, side, netuid) or {}).get("coldkey") != self.address):
                 continue
             journal.record_action(
                 self.network,
@@ -1076,42 +1186,42 @@ class LendingChain:
                 netuid,
                 success=True,
                 extrinsic_id=None,
-                detail={"note": "链上已经没有这个仓，可能已平掉或被链自动结束。"},
+                detail={"coldkey": self.address, "note": "链上已经没有这个仓，可能已平掉或被链自动结束。"},
             )
             journal.forget(self.network, side, netuid)
 
-    async def _rooms(self, client: Client, netuids: set[int]) -> dict[int, dict]:
-        semaphore = asyncio.Semaphore(4)
+    async def _rooms(self, reader: BackgroundReads, netuids: set[int]) -> dict[int, dict]:
+        semaphore = asyncio.Semaphore(2)
 
         async def one(netuid: int):
             async with semaphore:
-                try:
-                    market = await client.lending.lending_market(netuid)
-                except Exception:
-                    return netuid, {"short": "0", "long": "0"}
+                market = await reader.call(lambda c: c.lending.lending_market(netuid))
             if not market:
-                return netuid, {"short": "0", "long": "0"}
+                return netuid, {}
             return netuid, {
                 "short": plain(market["short_room_tao"]),
                 "long": plain(market["long_room_tao"]),
                 "spot": plain(market["spot_price"]),
             }
 
-        pairs = await asyncio.gather(*(one(netuid) for netuid in netuids))
+        pairs = await collect(*(one(netuid) for netuid in netuids))
         return {netuid: room for netuid, room in pairs}
 
-    async def _fill_names(self, client: Client, netuids: set[int], network: str) -> None:
+    async def _fill_names(self, reader: BackgroundReads, netuids: set[int], network: str) -> None:
         from bittensor.reads.base import utf8_text
 
-        needed = sorted(netuids)
+        store = self._names.setdefault(network, {})
+        expired = time.monotonic() - self._names_at.get(network, -300) >= 300
+        needed = sorted(netuids if expired else netuids.difference(store))
         if not needed:
             return
-        idents = await client._substrate.query_batch(
+        idents = await reader.call(lambda c: c._substrate.query_batch(
             "SubtensorModule",
             "SubnetIdentitiesV3",
             [[netuid] for netuid in needed],
-        )
-        store = self._names.setdefault(network, {})
+        ))
+        if expired:
+            self._names_at[network] = time.monotonic()
         for netuid, ident in zip(needed, idents):
             raw = ident.get("subnet_name") if isinstance(ident, dict) else ""
             store[netuid] = str(utf8_text(raw) or "").strip()
@@ -1126,39 +1236,49 @@ class LendingChain:
             amount = int(value["proceeds"])
             collateral = int(value["collateral"])
         else:
-            size = int(value.get("collateral") or 0)
+            size = int(value.get("alpha_bought") or value.get("bought_alpha") or 0)
             amount = int(value.get("lifted_tao") or 0)
-            collateral = size
+            collateral = int(value.get("collateral") or 0)
         return {
             "side": side,
             "netuid": netuid,
             "name": names.get(netuid, ""),
             "coldkey": coldkey,
             "mine": coldkey == self.address,
-            "alpha": format(Balance.from_rao(size, netuid).decimal, "f"),
+            "alpha": _amount(size, netuid, "alpha") if size else "",
             "proceeds_tao": format(Balance.from_rao(amount).decimal, "f"),
-            "collateral_tao": format(Balance.from_rao(collateral, 0 if side == "short" else netuid).decimal, "f"),
+            "collateral_tao" if side == "short" else "collateral_alpha":
+                _amount(collateral, netuid, "tao" if side == "short" else "alpha"),
             "opened_at": opened,
             "blocks_ago": ago,
             "seconds_ago": ago * 12,
         }
 
-    async def open_shorts(self) -> dict:
+    async def open_shorts(self, *, index_only=False) -> dict:
         network = self.network
-        client = self.clients[network]
-        block, shorts, borrows, longs = await asyncio.gather(
-            client._substrate.block_number(),
-            client._substrate.query_map("Lending", "Positions"),
-            client._substrate.query_map("Lending", "LongPositions"),
-            client._substrate.query_map("Lending", "BuyLongPositions"),
+        reader = self._readers[network]
+        block, shorts, borrows, longs = await collect(
+            reader.call(lambda c: c._substrate.block_number()),
+            reader.call(lambda c: c._substrate.query_map("Lending", "Positions")),
+            reader.call(lambda c: c._substrate.query_map("Lending", "LongPositions")),
+            reader.call(lambda c: c._substrate.query_map("Lending", "BuyLongPositions")),
         )
+        if any(items is None for items in (shorts, longs, borrows)):
+            raise BittensorError("全网仓位数据不完整，请刷新重试。")
+        if index_only:
+            return {"network": network, "rows": [
+                {"side": side, "netuid": int(key[0]), "coldkey": str(key[1])}
+                for side, records in (("short", shorts), ("long", longs), ("borrow", borrows))
+                for key, _ in records or []
+            ]}
         rows = [
             *(self._book_row("short", key, value, block) for key, value in shorts or []),
             *(self._book_row("borrow", key, value, block) for key, value in borrows or []),
             *(self._book_row("long", key, value, block) for key, value in longs or []),
         ]
-        await self._fill_names(client, {row["netuid"] for row in rows}, network)
-        rooms = await self._rooms(client, {row["netuid"] for row in rows})
+        netuids = {row["netuid"] for row in rows}
+        await self._fill_names(reader, netuids, network)
+        rooms = await self._rooms(reader, netuids)
         for row in rows:
             row["name"] = self._names.get(network, {}).get(row["netuid"], "")
             room = rooms.get(row["netuid"], {})
@@ -1168,11 +1288,11 @@ class LendingChain:
             alpha = _num(row["alpha"])
             current = alpha * spot
             row["spot_price"] = format(spot, "f") if spot > 0 else ""
-            if row["side"] == "short" and alpha > 0:
+            if row["side"] != "borrow" and alpha > 0:
                 row["entry_price"] = format(opened / alpha, "f")
             else:
                 row["entry_price"] = ""
-            if spot > 0:
+            if spot > 0 and alpha > 0 and row["side"] != "borrow":
                 pnl = opened - current if row["side"] == "short" else current - opened
                 row["pnl_tao"] = format(pnl, "f")
             else:
@@ -1190,16 +1310,16 @@ class LendingChain:
 
     async def closes(self) -> dict:
         network = self.network
-        client = self.clients[network]
+        reader = self._readers[network]
         rows = journal.list_closes(network)
-        await self._fill_names(client, {int(row["netuid"]) for row in rows}, network)
+        await self._fill_names(reader, {int(row["netuid"]) for row in rows}, network)
         names = self._names.get(network, {})
         for row in rows:
             row["name"] = names.get(int(row["netuid"]), "")
             row["mine"] = row["coldkey"] == self.address
             row["network"] = network
         scan = journal.close_scan(network)
-        block = await client._substrate.block_number()
+        block = await reader.call(lambda c: c._substrate.block_number())
         return {
             "network": network,
             "block": block,
@@ -1217,21 +1337,24 @@ class LendingChain:
                 caught_up = await self._index_close_batch()
             except asyncio.CancelledError:
                 raise
+            except RpcBusy as exc:
+                await asyncio.sleep(max(8, exc.seconds))
+                continue
             except Exception:
                 await asyncio.sleep(4)
                 continue
-            await asyncio.sleep(4 if caught_up else 0.25)
+            await asyncio.sleep(12 if caught_up else 2)
 
     async def _index_close_batch(self) -> bool:
         if self.write_lock.locked():
             return True
         network = self.network
-        client = self.clients.get(network)
-        if client is None:
+        reader = self._readers.get(network)
+        if reader is None:
             return True
         async with self._index_lock:
-            await self._seed_known_closes(client, network)
-            head = await client._substrate.block_number()
+            await self._seed_known_closes(reader, network)
+            head = await reader.call(lambda c: c._substrate.block_number())
             scan = journal.close_scan(network)
             if scan is None:
                 scan = {
@@ -1245,7 +1368,7 @@ class LendingChain:
             if scan["forward_next"] <= head:
                 start = scan["forward_next"]
                 end = min(head, start + CLOSE_BATCH - 1)
-                await self._scan_close_range(client, network, start, end)
+                await self._scan_close_range(reader, network, start, end)
                 scan["forward_next"] = end + 1
                 self._store_scan(network, scan)
                 journal.fill_short_pnl(network, self._pnl_floor(scan))
@@ -1253,7 +1376,7 @@ class LendingChain:
             if scan.get("price_next", scan["back_next"]) > scan["back_next"]:
                 end = scan["price_next"]
                 start = max(scan["back_next"] + 1, end - CLOSE_BATCH + 1)
-                await self._scan_close_range(client, network, start, end)
+                await self._scan_close_range(reader, network, start, end)
                 scan["price_next"] = start - 1
                 self._store_scan(network, scan)
                 journal.fill_short_pnl(network, scan["price_next"] + 1)
@@ -1261,7 +1384,7 @@ class LendingChain:
             if scan["rescan_next"] > scan["back_next"]:
                 end = scan["rescan_next"]
                 start = max(scan["back_next"] + 1, end - CLOSE_BATCH + 1)
-                await self._scan_close_range(client, network, start, end)
+                await self._scan_close_range(reader, network, start, end)
                 scan["rescan_next"] = start - 1
                 self._store_scan(network, scan)
                 journal.fill_short_pnl(network, scan["rescan_next"] + 1)
@@ -1274,7 +1397,7 @@ class LendingChain:
             end = scan["back_next"]
             start = max(scan["floor"], end - CLOSE_BATCH + 1)
             try:
-                await self._scan_close_range(client, network, start, end)
+                await self._scan_close_range(reader, network, start, end)
             except _ScanPruned:
                 scan["back_next"] = start
                 scan["floor"] = start
@@ -1303,10 +1426,9 @@ class LendingChain:
             return scan["rescan_next"] + 1
         return scan["back_next"] + 1
 
-    async def _seed_known_closes(self, client: Client, network: str) -> None:
+    async def _seed_known_closes(self, reader: BackgroundReads, network: str) -> None:
         if network in self._seeded:
             return
-        self._seeded.add(network)
         pairs = journal.short_action_pairs(network)
         blocks = set(journal.action_blocks(network))
         for open_block, close_block in pairs:
@@ -1316,7 +1438,9 @@ class LendingChain:
         opens: list[dict] = []
         for number in sorted(blocks):
             try:
-                found_closes, found_opens = await self._closes_in_block(client, network, number)
+                found_closes, found_opens = await reader.call(lambda c: self._closes_in_block(c, network, number))
+            except RpcBusy:
+                raise
             except Exception:
                 continue
             closes.extend(found_closes)
@@ -1324,23 +1448,17 @@ class LendingChain:
         journal.save_closes(closes)
         journal.save_short_opens(opens)
         journal.apply_known_short_pnl(network, pairs)
+        self._seeded.add(network)
 
-    async def _scan_close_range(self, client: Client, network: str, start: int, end: int) -> None:
-        semaphore = asyncio.Semaphore(6)
-
-        async def one(number: int):
-            async with semaphore:
-                try:
-                    return await self._closes_in_block(client, network, number)
-                except _ScanPruned:
-                    return None
-
-        parts = await asyncio.gather(*(one(number) for number in range(start, end + 1)))
+    async def _scan_close_range(self, reader: BackgroundReads, network: str, start: int, end: int) -> None:
         closes: list[dict] = []
         opens: list[dict] = []
         pruned = False
-        for part in parts:
-            if part is None:
+        # 补录串行进行，每块重新排队，给页面查询和交易留出余量。
+        for number in range(start, end + 1):
+            try:
+                part = await reader.call(lambda c: self._closes_in_block(c, network, number))
+            except _ScanPruned:
                 pruned = True
             else:
                 closes.extend(part[0])
@@ -1374,7 +1492,9 @@ class LendingChain:
             return [], opens
         try:
             moment = await client._substrate.query("Timestamp", "Now", [], block_hash)
-        except Exception:
+        except Exception as exc:
+            if throttle_delay(exc) is not None:
+                raise
             moment = None
         closed_at = _iso_ms(moment)
         rows = []
@@ -1384,26 +1504,44 @@ class LendingChain:
                 rows.append(row)
         return rows, opens
 
-    async def preview(self, side: str, action: str, netuid: int, amount: str | None, tolerance: float) -> dict:
+    async def _plan(self, side, action, netuid, amount, tolerance, hotkey):
+        network, wallet, address = self.network, self.wallet, self.address
+        buying = side == "long" and action == "open"
+        if buying and not hotkey:
+            raise BittensorError("请先刷新价格并选择抵押热键。")
+        intent = _intent(side, action, netuid, amount, hotkey if buying else self.hotkey, tolerance)
+        plan = await self.write.plan(intent, wallet, shielded=True)
+        body = plan.to_dict()
+        body["ok"] = plan.ok
+        if buying:
+            body["hotkey"] = hotkey
+            if plan.ok:
+                # SDK 预检检查单热键质押；另查子网可用上限，避免计入已锁定份额。
+                limits = await self.write.staking.stake_availability(address, netuid)
+                available = limits["available"].decimal
+                required = Decimal(body["preview"]["collateral_alpha"])
+                if required > available:
+                    body["ok"] = False
+                    body["violations"] = [_shortfall(netuid, hotkey, available, required)]
+        if network != self.network or wallet is not self.wallet:
+            raise BittensorError("网络或钱包已变更，请重新报价。")
+        return intent, body
+
+    async def preview(self, side: str, action: str, netuid: int, amount: str | None, tolerance: float,
+                      hotkey: str | None = None) -> dict:
         if self.write_lock.locked():
             raise BittensorError("上一笔还在上链，等它完成再报价。")
         # 开仓、平仓都走 MevShield；平仓按要求强制加密，不能改成明文。
-        shielded = True
         async with self.write_lock:
-            network, wallet = self.network, self.wallet
-            intent = _intent(side, action, netuid, amount, self.hotkey, tolerance)
-            plan = await self.write.plan(intent, wallet, shielded=shielded)
-            if network != self.network or wallet is not self.wallet:
-                raise BittensorError("网络或钱包已变更，请重新报价。")
-        body = plan.to_dict()
-        body["network"] = network
+            _, body = await self._plan(side, action, netuid, amount, tolerance, hotkey)
+        body["network"] = self.network
         body["amount"] = amount
         body["labels"] = {key: PREVIEW_LABEL.get(key, key) for key in (body.get("preview") or {})}
         body["side"] = side
         body["action"] = action
         body["netuid"] = netuid
         body["side_label"] = SIDE_LABEL[side]
-        body["shielded"] = shielded
+        body["shielded"] = True
         body["wallet"] = self.wallet_name
         body["address"] = self.address
         body["reasons"] = explain_plan(body)
@@ -1465,11 +1603,12 @@ class LendingChain:
         network, wallet, client = self.network, self.wallet, self.write
         self._quick_quote = None
         context = {"network": network, "wallet": self.wallet_name, "address": self.address, "netuid": netuid}
-        market, params, position = await asyncio.gather(
-            client.lending.lending_market(netuid),
-            client.lending.lending_params(),
-            client.lending.short_position(netuid, self.address),
-        )
+        async with self.write_lock:
+            market, params, position = await collect(
+                client.lending.lending_market(netuid),
+                client.lending.lending_params(),
+                client.lending.short_position(netuid, self.address),
+            )
         if self.network != network or self.wallet is not wallet:
             raise BittensorError("网络或钱包已变更，请刷新报价。")
         if position is not None:
@@ -1552,23 +1691,23 @@ class LendingChain:
             return await self._execute("short", "open", quote.netuid, intent, quote.preview, authorization)
 
     async def submit(self, side: str, action: str, netuid: int, amount: str | None,
-                     tolerance: float, authorization: str = "") -> dict:
+                     tolerance: float, authorization: str = "", hotkey: str | None = None,
+                     max_collateral_alpha: str | None = None) -> dict:
         if self.write_lock.locked():
             raise BittensorError("上一笔还在上链。")
         async with self.write_lock:
-            network, wallet = self.network, self.wallet
-            intent = _intent(side, action, netuid, amount, self.hotkey, tolerance)
-            plan = await self.write.plan(intent, wallet, shielded=True)
-            if self.network != network or self.wallet is not wallet:
-                raise BittensorError("网络或钱包已变更，请重新报价。")
-            preview = plan.to_dict()
-            if not plan.ok:
+            intent, preview = await self._plan(side, action, netuid, amount, tolerance, hotkey)
+            if not preview["ok"]:
                 raise BittensorError(" ".join(explain_plan(preview)) or "报价没有通过，没有上链。")
+            if side == "long" and action == "open":
+                if (not max_collateral_alpha or not re.fullmatch(r"\d+(?:\.\d{1,9})?", max_collateral_alpha)
+                        or Decimal(preview["preview"]["collateral_alpha"]) > Decimal(max_collateral_alpha)):
+                    raise BittensorError("所需抵押已超过确认值或报价不完整，请重新报价。")
             return await self._execute(side, action, netuid, intent, preview, authorization)
 
     async def _execute(self, side: str, action: str, netuid: int, intent, preview: dict, authorization: str) -> dict:
         """调用方持有 write_lock。按提交时的网络记账。"""
-        network = self.network
+        network, address = self.network, self.address
         signer = self._ensure_signing(authorization)
         self._quick_quote = None
         self._close_quote = None
@@ -1577,13 +1716,14 @@ class LendingChain:
             wait_for_inclusion=True, wait_for_finalization=False,
         )
         payload = result.to_dict()
-        detail = {"preview": preview.get("preview"), "fee_tao": payload.get("fee_tao"), "message": payload.get("message")}
+        detail = {"coldkey": address, "preview": preview.get("preview"),
+                  "fee_tao": payload.get("fee_tao"), "message": payload.get("message")}
         journal.record_action(
             network, action, side, netuid,
             success=bool(result.success), extrinsic_id=result.extrinsic_id, detail=detail,
         )
         if result.success and action == "open":
-            journal.remember_open(network, side, netuid, preview.get("preview") or {})
+            journal.remember_open(network, side, netuid, {**(preview.get("preview") or {}), "coldkey": address})
         if result.success and action == "close":
             journal.forget(network, side, netuid)
         if not result.success:
@@ -1608,7 +1748,11 @@ def explain_plan(body: dict) -> list[str]:
     reasons: list[str] = []
     for item in body.get("violations") or []:
         text = str(item)
-        if "cannot pay the" in text and "collateral" in text:
+        if throttle_delay(text) is not None:
+            reasons.append("节点繁忙，未能完成预检，请稍后重新报价。")
+        elif reason := _stake_error(text):
+            reasons.append(reason)
+        elif "cannot pay the" in text and "collateral" in text:
             amounts = _tao_numbers(text)
             free = amounts[0] if amounts else ""
             need = amounts[1] if len(amounts) > 1 else collateral
@@ -1624,7 +1768,7 @@ def explain_plan(body: dict) -> list[str]:
             reasons.append(f"金额不够。平仓还款还差 {short} TAO。" if short else "金额不够。可用余额不够还这笔借入的 TAO。")
         else:
             reasons.append(text)
-    return reasons
+    return list(dict.fromkeys(reasons))
 
 
 def is_chain_error(exc: Exception) -> bool:

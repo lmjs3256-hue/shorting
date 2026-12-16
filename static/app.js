@@ -1,30 +1,39 @@
 const state = {
   busy: false,
+  page: "trade",
   status: null,
   positions: null,
+  action: "open",
   side: "short",
   spot: 0,
   linking: false,
+  panelHidden: false,
   opens: [],
   closes: [],
+  history: [],
+  markets: [],
+  marketRules: null,
+  marketSort: { key: "short_room_tao", dir: "desc" },
   closeScan: null,
   network: "finney",
   openSort: { key: "proceeds_tao", dir: "desc" },
   closeSort: { key: "block", dir: "desc" },
 };
 
-const $ = (id) => document.getElementById(id);
+let orderDoc = document;
+let orderWindow = null;
+const $ = (id) => orderDoc.getElementById(id) || document.getElementById(id);
 
 function escapeHtml(text) {
   return String(text).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
-function tao(value) {
+function tao(value, precision = 6) {
   if (value === null || value === undefined || value === "") return "—";
   const number = Number(value);
   if (!Number.isFinite(number)) return escapeHtml(value);
-  return number.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+  return number.toLocaleString("zh-CN", { maximumFractionDigits: precision });
 }
 
 function tao5(value) {
@@ -50,6 +59,14 @@ function sizeText(number) {
 function subnetLabel(netuid, name) {
   const title = (name || "").trim();
   return title ? `${netuid} · ${escapeHtml(title)}` : String(netuid);
+}
+
+function subnetPick(netuid, name = "") {
+  const id = Number(netuid);
+  const label = name ? subnetLabel(id, name) : `SN${id}`;
+  const selected = Number(orderNetuid().value) === id ? " is-selected" : "";
+  return `<button type="button" class="subnet-pick${selected}" data-pick-netuid="${id}"
+    title="${label} · 带入开仓面板">${label}</button>`;
 }
 
 function shortAddress(address) {
@@ -131,8 +148,13 @@ async function api(path, options = {}) {
     if (text) body = JSON.parse(text);
     if (!response.ok) {
       const detail = body.detail || body.message || response.statusText;
-      const error = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
-      error.status = response.status;
+      const message = typeof detail === "string" ? detail : JSON.stringify(detail);
+      const busy = response.status === 429 || /rpc work limit exceeded|http 429|too many requests/i.test(message);
+      const error = new Error(!busy ? message : path.endsWith("/submit")
+        ? "节点限流，交易结果待核实。请先查仓位和链上记录，不要重复提交。"
+        : "节点繁忙，请稍后重试。");
+      error.status = busy ? 429 : response.status;
+      error.retryAfter = Number(response.headers?.get("Retry-After")) || 0;
       throw error;
     }
     return body;
@@ -211,6 +233,7 @@ const signing = (() => {
     $("unlock-target").textContent = `${network === "finney" ? "主网" : "测试网"} · ${wallet} · ${shortAddress(address)}`;
     $("unlock-error").textContent = "";
     input.value = "";
+    try { window.focus(); } catch { /* 解锁在主页面输入 */ }
     dialog.showModal();
     input.focus();
   }
@@ -293,7 +316,14 @@ const signing = (() => {
 })();
 
 function showPage(name) {
-  if (name !== "trade") resetQuick("已停止抢额报价，按回车重新查询。");
+  if (state.busy) return;
+  const changed = state.page !== name;
+  if (changed) {
+    refreshGen++;
+    rpcNote("");
+    state.page = name;
+    renderOrderMode();
+  }
   const leavingMine = mineVisible() && name !== "mine";
   if (leavingMine) clearMine();
   document.querySelectorAll("[data-page]").forEach((section) => {
@@ -303,15 +333,34 @@ function showPage(name) {
   document.querySelectorAll("[data-nav]").forEach((button) => {
     button.classList.toggle("is-on", button.dataset.nav === name);
   });
-  if (name === "mine") refreshGen++;
   if (recordPaths[name]) loadRecords(name);
-  if (leavingMine) {
-    refresh().catch((error) => say(error.message, "bad"));
-  }
+  else if (changed) refresh();
 }
 
 let refreshGen = 0;
-const recordPaths = { mine: "/api/my-shorts", opens: "/api/open-shorts", closes: "/api/closes" };
+let refreshing = null;
+let nextPoll = 0;
+const pollMs = { trade: 8000, mine: 8000, opens: 24000, closes: 16000, subnets: 48000, history: 16000 };
+
+function rpcNote(text) {
+  $("rpc-note").textContent = text;
+  $("rpc-note").hidden = !text;
+}
+
+function backgroundError(error) {
+  if (error.status === 429) {
+    nextPoll = Date.now() + 1000 * Math.max(8, error.retryAfter || 0);
+    return "节点繁忙，数据暂未更新，稍后自动重查。";
+  }
+  if (error.status === 504 || error.message.startsWith("请求超时")) {
+    return "查询超时，数据暂未更新，稍后自动重查。";
+  }
+  return `后台刷新失败：${error.message}`;
+}
+
+const recordPaths = {
+  mine: "/api/my-shorts", opens: "/api/open-shorts", closes: "/api/closes", subnets: "/api/markets",
+};
 const recordLoads = new Map();
 
 function setRefreshBusy(page, busy) {
@@ -334,6 +383,7 @@ async function loadRecords(page, manual = false) {
   const previous = recordLoads.get(page);
   if (previous && (!manual || previous.manual)) return;
   const request = { manual, network: state.network };
+  nextPoll = Date.now() + pollMs[page];
   recordLoads.set(page, request);
   const info = $(`${page}-update`);
   if (manual) setRefreshBusy(page, true);
@@ -342,7 +392,8 @@ async function loadRecords(page, manual = false) {
     info.textContent = "正在获取最新记录…";
   }
   try {
-    const data = await api(recordPaths[page], {
+    const path = page === "subnets" && manual ? "/api/markets?refresh=true" : recordPaths[page];
+    const data = await api(path, {
       cache: "no-store", timeoutMs: page === "mine" ? 23000 : 45000,
     });
     if (recordLoads.get(page) !== request) return;
@@ -356,6 +407,12 @@ async function loadRecords(page, manual = false) {
     } else if (page === "opens") {
       state.opens = data.rows;
       renderOpens();
+    } else if (page === "subnets") {
+      state.markets = data.rows;
+      state.marketRules = data.rules;
+      if (filters.subnets.addr.value.trim()) loadMarketOwners();
+      else marketOwners = ownerRequest = null;
+      renderMarkets();
     } else {
       state.closes = data.rows;
       state.closeScan = data;
@@ -367,9 +424,9 @@ async function loadRecords(page, manual = false) {
   } catch (error) {
     if (recordLoads.get(page) !== request) return;
     if (page === "mine") clearMine({ keepMessage: true });
-    const text = error.message === "Not Found" ? "请重启桌面「做空借贷」加载新功能。" : error.message;
+    const text = error.message === "Not Found" ? "请重启桌面「做空借贷」加载新功能。" : backgroundError(error);
     info.dataset.state = "error";
-    info.textContent = `刷新失败：${text}`;
+    info.textContent = text;
   } finally {
     if (recordLoads.get(page) === request) {
       recordLoads.delete(page);
@@ -441,6 +498,88 @@ const openPager = createPager("opens", renderOpens);
 const closePager = createPager("closes", renderCloses);
 const mineOpenPager = createPager("mine-open", renderMine);
 const mineClosedPager = createPager("mine-closed", renderMine);
+const marketPager = createPager("subnets", renderMarkets);
+
+const sideNames = { short: "做空", long: "做多", borrow: "借贷" };
+const filters = {};
+function initFilters() {
+  const renders = { trade: renderPositions, mine: renderMine, opens: renderOpens,
+    closes: renderCloses, subnets: renderMarkets, history: renderHistory };
+  const pagers = { mine: [mineOpenPager, mineClosedPager], opens: [openPager],
+    closes: [closePager], subnets: [marketPager] };
+  for (const bar of document.querySelectorAll("[data-filters]")) {
+    const page = bar.dataset.filters;
+    const prefix = { opens: "filter", closes: "close-filter" }[page] || `${page}-filter`;
+    const subnetId = { mine: "mine-filter", subnets: "filter" }[page] || `${prefix}-netuid`;
+    bar.innerHTML = `
+      <label class="filter-field">方向<select id="${prefix}-side" aria-label="筛选方向">
+        <option value="">全部</option><option value="long">做多</option>
+        <option value="short">做空</option><option value="borrow">借贷</option>
+      </select></label>
+      <label class="filter-field">子网<input id="${subnetId}" type="text" autocomplete="off"
+        placeholder="${page === "subnets" ? "编号或名称" : "编号"}"></label>
+      <label class="filter-field">${page === "subnets" ? "持仓地址" : "地址"}<input id="${prefix}-addr"
+        type="text" autocomplete="off" spellcheck="false" placeholder="尾号或全文"></label>
+      <button type="button" class="ghost">重置</button>`;
+    const side = $(`${prefix}-side`), net = $(subnetId), addr = $(`${prefix}-addr`);
+    const reset = () => {
+      side.value = net.value = addr.value = "";
+      for (const pager of pagers[page] || []) pager.reset();
+    };
+    filters[page] = { side, net, addr, reset };
+    const update = () => {
+      for (const pager of pagers[page] || []) pager.reset();
+      if (page === "subnets" && addr.value.trim() && !marketOwners && !ownerRequest) loadMarketOwners();
+      renders[page]();
+    };
+    side.addEventListener("change", () => {
+      if (page === "subnets") {
+        state.marketSort = { key: side.value && side.value !== "short" ? "long_room_tao" : "short_room_tao", dir: "desc" };
+      }
+      update();
+    });
+    net.addEventListener("input", update);
+    addr.addEventListener("input", update);
+    bar.querySelector("button").addEventListener("click", () => { reset(); update(); });
+  }
+}
+
+function filterFor(page) {
+  const fields = filters[page];
+  const side = fields.side.value;
+  const net = fields.net.value.trim().toLowerCase();
+  const addr = fields.addr.value.trim();
+  const subnet = (row) => !net || (/^(sn)?\d+$/.test(net)
+    ? Number(row.netuid) === Number(net.replace(/^sn/, ""))
+    : page === "subnets" && String(row.name || "").toLowerCase().includes(net));
+  const address = (key) => !addr || (key && (addr.length >= 46
+    ? key === addr
+    : key.toLowerCase().endsWith(addr.toLowerCase()) || shortAddress(key) === addr));
+  const owner = (row) => (!side || side === row.side) && address(row.coldkey);
+  const match = (row) => owner(row) && subnet(row);
+  return { side, addr, subnet, owner, match, active: Boolean(side || net || addr) };
+}
+
+let marketOwners = null, ownerRequest = null, ownerError = "";
+async function loadMarketOwners() {
+  const ticket = ownerRequest = {};
+  ownerError = "";
+  try {
+    const data = await api("/api/open-shorts?index_only=true", { timeoutMs: 20000 });
+    if (ticket !== ownerRequest) return;
+    if (data.network !== state.network) throw new Error("网络已变更，请重新刷新。");
+    marketOwners = data.rows;
+  } catch (error) {
+    if (ticket !== ownerRequest) return;
+    marketOwners = null;
+    ownerError = backgroundError(error);
+  } finally {
+    if (ticket === ownerRequest) {
+      ownerRequest = null;
+      renderMarkets();
+    }
+  }
+}
 
 function whenText(row) {
   if (!row.closed_at) return `#${row.block}`;
@@ -474,32 +613,25 @@ const closeMethods = {
 function renderCloses() {
   const { key, dir } = state.closeSort;
   const mul = dir === "asc" ? 1 : -1;
-  const netuidQuery = ($("close-filter-netuid").value || "").trim();
-  const addressTail = ($("close-filter-addr").value || "").trim().toLowerCase();
-  const filtering = netuidQuery !== "" || addressTail !== "";
+  const { match, active: filtering } = filterFor("closes");
   const rows = state.closes
     .filter((row) => !row.network || row.network === state.network)
-    .filter((row) => {
-      if (netuidQuery && String(row.netuid) !== netuidQuery) return false;
-      if (addressTail && !String(row.coldkey).toLowerCase().endsWith(addressTail)) return false;
-      return true;
-    })
+    .filter(match)
     .sort((a, b) => (Number(a[key]) - Number(b[key])) * mul);
-  const labels = { block: "时间", netuid: "子网", entry_price: "开空价格", close_price: "平仓价格", pnl_tao: "盈亏" };
+  const labels = { block: "时间", netuid: "子网", entry_price: "开仓价格", close_price: "平仓价格", pnl_tao: "盈亏" };
   document.querySelectorAll("table.closes th.sortable").forEach((header) => {
     const sort = header.dataset.sort;
     const mark = sort === key ? (dir === "asc" ? " ↑" : " ↓") : "";
     header.textContent = labels[sort] + mark;
   });
-  const sideName = { short: "做空", borrow: "借贷", long: "做多" };
   const visible = closePager.slice(rows, state.closes.length);
   $("closes").innerHTML = visible.map(({ row, number }) => `
     <tr class="${row.mine ? "mine" : ""}">
       <td class="c-index">${number}</td>
       <td>${whenText(row)}</td>
       <td class="method-${row.method}">${closeMethods[row.method] || row.method}</td>
-      <td>${sideName[row.side] || row.side}</td>
-      <td>${subnetLabel(row.netuid, row.name)}</td>
+      <td>${sideNames[row.side] || "—"}</td>
+      <td>${subnetPick(row.netuid, row.name)}</td>
       <td>${addressButton(row)}</td>
       <td>${row.alpha ? `${tao(row.alpha)} α` : "—"}</td>
       <td>${refundText(row)}</td>
@@ -546,41 +678,44 @@ function clearMine({ keepMessage = false } = {}) {
 function renderMine() {
   const data = mine.data;
   if (!data) return;
-  const filter = $("mine-filter").value.trim();
-  const match = (row) => !filter || String(row.netuid) === filter;
+  const { match, active } = filterFor("mine");
+  const all = [...data.shorts, ...(data.longs || []), ...(data.borrows || [])]
+    .sort((a, b) => b.opened_at - a.opened_at);
   $("mine-wallet").textContent = `${data.network === "finney" ? "主网" : "测试网"} · ${data.wallet}`;
   $("mine-address").hidden = false;
   $("mine-address").textContent = `${shortAddress(data.address)} 复制`;
   $("mine-address").dataset.copy = data.address;
-  $("mine-status").textContent = `区块 ${data.block} · 共 ${data.shorts.length} 笔未平`;
+  $("mine-status").textContent = `区块 ${data.block} · 共 ${all.length} 笔未平`;
   $("mine-scan").textContent = `最近 100 笔已索引记录${data.catching_up ? " · 历史补录中" : ""}`;
-  const live = mineOpenPager.slice(data.shorts.filter(match), data.shorts.length);
+  const live = mineOpenPager.slice(all.filter(match), all.length);
   const closed = mineClosedPager.slice(data.closed.filter(match), data.closed.length);
-  $("mine-open").innerHTML = live.map(({ row, number }) => `
+  $("mine-open").innerHTML = live.map(({ row, number }) => {
+    const short = row.side === "short";
+    const pnl = short ? row.pnl_tao : row.pnl_alpha;
+    const unit = short ? "" : " α";
+    return `
     <tr>
-      <td class="c-index">${number}</td>
-      <td>SN${row.netuid}</td><td>#${row.opened_at}</td><td>${tao(row.amount_alpha)}</td>
+      <td class="c-index">${number}</td><td>${sideNames[row.side]}</td>
+      <td>${subnetPick(row.netuid)}</td><td>#${row.opened_at}</td><td>${short ? `${tao(row.amount_alpha)} α` : `${tao(row.amount_tao)} τ`}</td>
       <td>${tao5(row.entry_price)}</td><td>${tao5(row.spot_price)}</td>
-      <td>${tao2(row.debt_value_tao)}</td><td>${tao2(row.collateral_tao)}</td>
-      <td>${row.quote_error ? "报价失败" : tao2(row.quote?.refund_tao)}</td>
-      <td class="${cls(row.pnl_tao)}">${tao2(row.pnl_tao)}</td>
+      <td>${tao2(short ? row.debt_value_tao : row.collateral_value_tao)}</td>
+      <td>${tao2(short ? row.collateral_tao : row.collateral_alpha)}${unit}</td>
+      <td>${row.quote_error ? "报价失败" : tao2(short ? row.quote?.refund_tao : row.quote?.collateral_returned_alpha) + unit}</td>
+      <td class="${cls(pnl)}">${tao2(pnl)}${pnl == null ? "" : unit}</td>
       <td>${row.overdue ? "已到期" : duration(row.seconds_left)}</td>
-      <td><button type="button" data-mine-close="${row.netuid}">加密平仓</button></td>
-    </tr>`).join("") || `<tr><td colspan="12" class="empty">${filter ? "没有符合条件的未平空单。" : "当前钱包没有未平空单。"}</td></tr>`;
+      <td>${short ? `<button type="button" data-mine-close="${row.netuid}">加密平仓</button>`
+        : `<button type="button" data-close="${row.side}" data-netuid="${row.netuid}">平仓报价</button>`}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="13" class="empty">${active ? "没有符合条件的仓位。" : "当前钱包没有未平仓位。"}</td></tr>`;
   $("mine-closed").innerHTML = closed.map(({ row, number }) => `
     <tr>
-      <td class="c-index">${number}</td>
-      <td>SN${row.netuid}</td><td>${whenText(row)}</td><td>${closeMethods[row.method] || "其他"}</td>
+      <td class="c-index">${number}</td><td>${sideNames[row.side]}</td>
+      <td>${subnetPick(row.netuid)}</td><td>${whenText(row)}</td><td>${closeMethods[row.method] || "其他"}</td>
       <td>${tao(row.alpha)}</td><td>${price5(row, "entry_price")}</td><td>${price5(row, "close_price")}</td>
       <td>${refundText(row)}</td><td class="${cls(row.pnl_tao)}">${tao2(row.pnl_tao)}</td>
-    </tr>`).join("") || `<tr><td colspan="9" class="empty">已索引范围内没有匹配的平仓记录。</td></tr>`;
+    </tr>`).join("") || `<tr><td colspan="10" class="empty">已索引范围内没有匹配的平仓记录。</td></tr>`;
 }
 
-$("mine-filter").addEventListener("input", () => {
-  mineOpenPager.reset();
-  mineClosedPager.reset();
-  renderMine();
-});
 $("mine-cancel").addEventListener("click", () => $("mine-dialog").close());
 $("mine-dialog").addEventListener("close", () => {
   mine.confirmation = null;
@@ -634,23 +769,15 @@ $("mine-confirm-form").addEventListener("submit", (event) => {
 function renderOpens() {
   const { key, dir } = state.openSort;
   const mul = dir === "asc" ? 1 : -1;
-  const netuidQuery = ($("filter-netuid").value || "").trim();
-  const addressTail = ($("filter-addr").value || "").trim().toLowerCase();
-  const filtering = netuidQuery !== "" || addressTail !== "";
+  const { match, active: filtering } = filterFor("opens");
   const rows = state.opens
     .filter((row) => !row.network || row.network === state.network)
-    .filter((row) => {
-      if (!filtering) return true;
-      if (row.side !== "short") return false;
-      if (netuidQuery && String(row.netuid) !== netuidQuery) return false;
-      if (addressTail && !String(row.coldkey).toLowerCase().endsWith(addressTail)) return false;
-      return true;
-    })
+    .filter(match)
     .sort((a, b) => (Number(a[key]) - Number(b[key])) * mul);
   const labels = {
     netuid: "子网",
     opened_at: "开仓时间",
-    proceeds_tao: "开空额度",
+    proceeds_tao: "开仓额度",
     room_tao: "剩余额度",
     pnl_tao: "盈亏",
   };
@@ -659,37 +786,273 @@ function renderOpens() {
     const mark = sort === key ? (dir === "asc" ? " ↑" : " ↓") : "";
     header.textContent = labels[sort] + mark;
   });
-  const sideName = { short: "做空", borrow: "借贷", long: "做多" };
   const visible = openPager.slice(rows, state.opens.length);
   $("opens").innerHTML = visible.map(({ row, number }) => `
     <tr class="${row.mine ? "mine" : ""}">
       <td class="c-index">${number}</td>
-      <td>${sideName[row.side] || "做空"}</td>
-      <td>${subnetLabel(row.netuid, row.name)}</td>
+      <td>${sideNames[row.side] || "—"}</td>
+      <td>${subnetPick(row.netuid, row.name)}</td>
       <td>${tao5(row.spot_price)}</td>
       <td>${addressButton(row)}</td>
-      <td>${tao(row.alpha)}${row.side === "short" ? " α" : " α"}</td>
+      <td>${row.alpha ? `${tao(row.alpha)} α` : "—"}</td>
       <td>${tao2(row.proceeds_tao)}</td>
       <td>${tao5(row.entry_price)}</td>
-      <td>${tao(row.collateral_tao)}</td>
+      <td>${row.side === "short" ? tao(row.collateral_tao) : `${tao(row.collateral_alpha)} α`}</td>
       <td>${tao(row.room_tao)}</td>
       <td class="${cls(row.pnl_tao)}">${tao2(row.pnl_tao)}</td>
       <td>${duration(row.seconds_ago)}前</td>
-    </tr>`).join("") || `<tr><td colspan="12" class="empty">${filtering ? "没有符合筛选的空单。" : "这个网络现在没有未平仓位。"}</td></tr>`;
+    </tr>`).join("") || `<tr><td colspan="12" class="empty">${filtering ? "没有符合筛选的仓位。" : "这个网络现在没有未平仓位。"}</td></tr>`;
+}
+
+let planGeneration = 0;
+let marketGeneration = 0;
+let longMarket = null;
+let capacityTicket = 0;
+const amounts = { short: $("amount").value, long: "", borrow: "" };
+
+function orderNetuid() {
+  return $(state.action === "open" && state.side === "short" ? "quick-netuid" : "netuid");
+}
+
+function syncPanelChrome() {
+  const detached = Boolean(orderWindow && !orderWindow.closed);
+  $("panel-pop").hidden = detached;
+  $("panel-focus").hidden = !detached;
+  $("panel-hide").textContent = detached ? "收回" : "收起";
+  $("panel-hide").title = detached ? "收回到本页" : "收起面板";
+  document.getElementById("panel-show").textContent = detached ? "定位交易窗口" : "交易窗口";
+}
+
+function showOrderPanel() {
+  state.panelHidden = false;
+  try { localStorage.setItem("lend.panelHidden", "0"); } catch { /* 会话内仍可用 */ }
+  $("order-panel").classList.remove("is-hidden");
+  if (orderWindow && !orderWindow.closed) {
+    try { orderWindow.focus(); } catch { /* 被系统拦截时仍保留窗口 */ }
+  }
+  syncPanelChrome();
+  $("order-panel").scrollTop = 0;
+}
+
+function hideOrderPanel() {
+  if (orderWindow && !orderWindow.closed) {
+    dockOrderWindow();
+    return;
+  }
+  state.panelHidden = true;
+  try { localStorage.setItem("lend.panelHidden", "1"); } catch { /* 会话内仍可用 */ }
+  $("order-panel").classList.add("is-hidden");
+  syncPanelChrome();
+}
+
+function focusOrderWindow() {
+  if (orderWindow && !orderWindow.closed) {
+    try { orderWindow.focus(); } catch { /* 忽略 */ }
+    return true;
+  }
+  return openOrderWindow();
+}
+
+function dockOrderWindow() {
+  const panel = $("order-panel");
+  const win = orderWindow;
+  orderWindow = null;
+  orderDoc = document;
+  if (panel.parentElement !== document.body) document.body.append(panel);
+  panel.classList.remove("is-hidden");
+  state.panelHidden = false;
+  try { localStorage.setItem("lend.panelHidden", "0"); } catch { /* 忽略 */ }
+  if (win && !win.closed) {
+    try { win.close(); } catch { /* 忽略 */ }
+  }
+  syncPanelChrome();
+}
+
+function openOrderWindow() {
+  if (orderWindow && !orderWindow.closed) {
+    try { orderWindow.focus(); } catch { /* 忽略 */ }
+    syncPanelChrome();
+    return true;
+  }
+  let win;
+  try {
+    win = window.open("", "lend-order", "popup=yes,width=400,height=760,resizable=yes,scrollbars=yes");
+    if (!win || win.closed) {
+      say("浏览器拦截了弹窗。请允许本站弹窗后，再点「移到桌面」。", "bad");
+      return false;
+    }
+    const doc = win.document;
+    doc.open();
+    doc.write("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>借贷交易</title></head><body class=\"order-popout\"></body></html>");
+    doc.close();
+    for (const sheet of document.querySelectorAll('link[rel="stylesheet"]')) {
+      const link = doc.createElement("link");
+      link.rel = "stylesheet";
+      link.href = sheet.href;
+      doc.head.appendChild(link);
+    }
+    const panel = $("order-panel");
+    panel.classList.remove("is-hidden");
+    panel.style.left = panel.style.top = panel.style.right = panel.style.bottom = "";
+    doc.body.append(panel);
+    orderDoc = doc;
+    orderWindow = win;
+    state.panelHidden = false;
+    try { localStorage.setItem("lend.panelHidden", "0"); } catch { /* 忽略 */ }
+    doc.addEventListener("click", onOrderDocumentClick);
+    win.addEventListener("pagehide", () => {
+      if (orderWindow === win) dockOrderWindow();
+    }, { once: true });
+    syncPanelChrome();
+    try { win.focus(); } catch { /* 忽略 */ }
+    return true;
+  } catch {
+    if (orderWindow === win) orderWindow = null;
+    orderDoc = document;
+    try { win?.close(); } catch { /* 忽略 */ }
+    if ($("order-panel").parentElement !== document.body) document.body.append($("order-panel"));
+    say("无法打开桌面交易窗口，已留在本页。", "bad");
+    syncPanelChrome();
+    return false;
+  }
+}
+
+async function onOrderDocumentClick(event) {
+  const copy = event.target.closest("[data-copy]");
+  if (copy) {
+    const address = copy.dataset.copy;
+    showCopyResult(address, await copyAddress(address));
+    return;
+  }
+  const confirm = event.target.closest("#confirm-btn");
+  if (confirm) {
+    const plan = JSON.parse($("quote").dataset.plan || "{}");
+    submit(plan).catch((error) => say(error.message, "bad"));
+  }
+}
+
+function clearPlan() {
+  planGeneration++;
+  $("quote").replaceChildren();
+  delete $("quote").dataset.plan;
+}
+
+function clearMarket() {
+  marketGeneration++;
+  capacityTicket++;
+  longMarket = null;
+  $("long-tools").hidden = true;
+  $("long-hotkey").replaceChildren();
+  $("long-capacity").textContent = "";
+  state.spot = 0;
+  $("market").replaceChildren();
+  $("exposure").value = "";
+}
+
+function highlightSubnet() {
+  const selected = orderNetuid().value;
+  document.querySelectorAll("[data-pick-netuid]").forEach((button) => {
+    button.classList.toggle("is-selected", button.dataset.pickNetuid === selected);
+  });
+}
+
+function renderOrderMode() {
+  const closing = state.action === "close";
+  const short = state.side === "short";
+  $("order-panel").classList.toggle("is-closing", closing);
+  $("quick-card").hidden = closing || !short;
+  $("standard-card").hidden = !closing && short;
+  orderDoc.querySelectorAll("#dock-actions .pick").forEach((button) => {
+    const active = button.dataset.action === state.action;
+    button.classList.toggle("is-on", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  orderDoc.querySelectorAll("#dock-sides .pick, #sides .pick").forEach((button) => {
+    const active = button.dataset.side === state.side;
+    button.classList.toggle("is-on", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  $("dock-title").textContent = closing ? "快速平仓" : "快速开仓";
+  $("amount-name").textContent = short ? "卖出 α" : state.side === "long" ? "做多金额 (TAO)" : "借入金额 (TAO)";
+  $("exposure-label").classList.toggle("is-hidden", !short || closing);
+  $("amount-hint").textContent = closing
+    ? "平仓只按子网和方向整笔关闭，强制 MevShield 加密。点列表平仓可带入。"
+    : short
+      ? "敞口按这个子网的当前价格估算。提交时按左边的 alpha 数量卖出。"
+      : state.side === "long" ? "填借入的 TAO。仅能抵押同一热键的本子网 α。借款买入的 α 一并锁定，利息会卖出 α 支付，价格下跌会放大损失。"
+        : "抵押已质押的 α，借入 TAO。以实际报价为准。";
+  $("quote-btn").textContent = closing
+    ? "平仓报价"
+    : short ? "看报价" : state.side === "long" ? "做多报价" : "借贷报价";
+  $("market-btn").hidden = closing;
+  if (!closing && short) syncExposureFromAlpha();
+  highlightSubnet();
+}
+
+function setAction(action) {
+  if (state.busy || state.action === action) return;
+  state.action = action;
+  resetQuick(action === "open" ? "输入编号或按回车刷新抢额报价。" : "");
+  clearPlan();
+  clearMarket();
+  say("");
+  showOrderPanel();
+  renderOrderMode();
+  if (action === "open" && !$("standard-card").hidden && $("netuid").value) {
+    loadMarket().catch((error) => say(error.message, "bad"));
+  }
 }
 
 function setSide(side) {
+  if (state.busy || state.side === side) return;
+  const netuid = orderNetuid().value;
+  amounts[state.side] = $("amount").value;
   state.side = side;
-  document.querySelectorAll("#sides .pick").forEach((button) => {
-    button.classList.toggle("is-on", button.dataset.side === side);
-  });
-  const short = side === "short";
-  $("amount-name").textContent = short ? "卖出 alpha" : "借入 TAO";
-  $("exposure-label").classList.toggle("is-hidden", !short);
-  $("amount-hint").textContent = short
-    ? "敞口按这个子网的当前价格估算。提交时按左边的 alpha 数量卖出。"
-    : "这里填要借出的 TAO。最小仓位是 10 TAO。";
-  if (short) syncExposureFromAlpha();
+  // 不把卖出的 α 数量或另一交易方向的草稿当成要借入的 TAO。
+  $("amount").value = amounts[side];
+  orderNetuid().value = netuid;
+  if (state.side === "short") $("netuid").value = netuid;
+  else $("quick-netuid").value = netuid;
+  resetQuick(state.action === "open" ? "输入编号或按回车刷新抢额报价。" : "");
+  clearPlan();
+  clearMarket();
+  say("");
+  showOrderPanel();
+  renderOrderMode();
+  if (state.action === "open" && !$("standard-card").hidden && $("netuid").value) {
+    loadMarket().catch((error) => say(error.message, "bad"));
+  }
+}
+
+function pickSubnet(netuid) {
+  if (state.busy) return;
+  showOrderPanel();
+  const input = orderNetuid();
+  input.value = netuid;
+  if (state.action === "open" && state.side === "short") $("netuid").value = netuid;
+  else $("quick-netuid").value = netuid;
+  clearPlan();
+  clearMarket();
+  say("");
+  highlightSubnet();
+  if (state.action === "close") previewTrade().catch((error) => say(error.message, "bad"));
+  else if (state.side === "short") requestQuickQuote(0);
+  else loadMarket().catch((error) => say(error.message, "bad"));
+}
+
+function quoteClose(side, netuid) {
+  if (state.busy) return;
+  showOrderPanel();
+  state.action = "close";
+  state.side = side;
+  $("netuid").value = netuid;
+  $("quick-netuid").value = netuid;
+  resetQuick("");
+  clearPlan();
+  clearMarket();
+  say("");
+  renderOrderMode();
+  previewTrade().catch((error) => say(error.message, "bad"));
 }
 
 function syncExposureFromAlpha() {
@@ -741,9 +1104,15 @@ function renderWalletSelect(wallets) {
 function renderStatus() {
   const status = state.status;
   if (!status) return;
+  $("dock-network").textContent = status.network === "finney" ? "主网 · 实盘" : "测试网";
+  $("dock-wallet").hidden = !status.address;
+  $("dock-wallet").dataset.copy = status.address || "";
+  $("dock-wallet").textContent = `${shortAddress(status.address)} 复制`;
+  if ($("quote").dataset.plan && !matchesWallet(JSON.parse($("quote").dataset.plan))) clearPlan();
   if (quick.quote && !matchesWallet(quick.quote)) resetQuick("网络或钱包已变更，请刷新报价。");
   if (mine.data && !matchesWallet(mine.data)) clearMine();
-  const pill = (on, name) => `<span class="pill ${on ? "on" : "off"}">${name} ${on ? "可开" : "已关"}</span>`;
+  if (longMarket && !matchesWallet(longMarket)) clearMarket();
+  const pill = (on, name) => `<span class="pill ${on == null ? "" : on ? "on" : "off"}">${name} ${on == null ? "待更新" : on ? "可开" : "已关"}</span>`;
   $("switches").innerHTML = [
     pill(status.shorting_enabled, "做空"),
     pill(status.borrowing_enabled, "借贷"),
@@ -756,15 +1125,15 @@ function renderStatus() {
   renderWalletSelect(status.wallets);
   const walletName = status.wallet || "—";
   $("net-note").textContent = status.network === "finney"
-    ? `主网可开空、平空，花的是真实 TAO。当前钱包 ${walletName}。`
+    ? `主网使用真实资金，开仓以链上开关和报价为准。当前钱包 ${walletName}。`
     : `测试网可以开仓和平仓。当前钱包 ${walletName}。`;
   const pnl = state.positions ? state.positions.unrealized_pnl_tao : null;
   $("stats").innerHTML = `
     <span class="metric">钱包 <b>${escapeHtml(walletName)}</b></span>
     <span class="metric">地址 <button type="button" class="copy" data-copy="${status.address}">${shortAddress(status.address)} 复制</button></span>
     <span class="metric">可用 <b>${tao2(status.free_tao)}</b></span>
-    <span class="metric">浮动盈亏 <b class="${cls(pnl)}">${tao2(pnl)}</b></span>
-    <span class="metric">区块 <b>${status.block}</b></span>
+    <span class="metric">空单浮盈亏 <b class="${cls(pnl)}">${tao2(pnl)}</b></span>
+    <span class="metric">区块 <b>${status.block ?? "—"}</b></span>
     <span class="metric">最小仓 <b>${tao2(status.min_notional_tao)}</b></span>
   `;
 }
@@ -773,10 +1142,10 @@ function positionRow(row) {
   const side = row.side === "short" ? "做空" : row.side === "borrow" ? "借贷" : "做多";
   const qty = row.side === "short" ? `${tao(row.amount_alpha)} α` : `${tao(row.amount_tao)} τ`;
   const exposure = row.side === "short" ? tao2(row.debt_value_tao) : tao2(row.collateral_value_tao);
-  const collateral = row.side === "short" ? tao(row.collateral_tao) : tao(row.collateral_alpha);
+  const collateral = row.side === "short" ? tao(row.collateral_tao) : `${tao(row.collateral_alpha)} α`;
   const refund = row.side === "short"
     ? tao(row.quote && row.quote.refund_tao)
-    : tao(row.quote && row.quote.repay_tao);
+    : `${tao(row.quote?.collateral_returned_alpha)} α`;
   const pnl = row.side === "short" ? tao2(row.pnl_tao) : tao2(row.pnl_alpha);
   const error = row.quote_error ? ` title="${row.quote_error.replaceAll('"', "'")}"` : "";
   return `<tr${error}>
@@ -786,7 +1155,7 @@ function positionRow(row) {
     <td>${exposure}</td>
     <td>${collateral}</td>
     <td>${refund}</td>
-    <td class="${cls(pnl)}">${pnl}</td>
+    <td class="${cls(pnl)}">${pnl}${row.side !== "short" && row.pnl_alpha != null ? " α" : ""}</td>
     <td>${(Number(row.rate_bps) / 100).toFixed(2)}%</td>
     <td>${duration(row.seconds_left)}</td>
     <td><button type="button" class="ghost" data-close="${row.side}" data-netuid="${row.netuid}">平仓</button></td>
@@ -811,22 +1180,24 @@ function renderOverview(rows) {
     return `<span>子网 ${row.netuid} ${name} <b class="${cls(value)}">${tao2(value)}${unit}</b></span>`;
   }).join("");
   $("pnl-overview").innerHTML = `
-    <div class="box"><span>浮动盈亏合计</span><b class="${cls(pnl)}">${tao2(pnl)} TAO</b></div>
-    <div class="box"><span>开仓子网</span><b>${rows.length}</b></div>
-    <div class="box"><span>锁定抵押</span><b>${tao(collateral)}</b></div>
-    <div class="box"><span>现在全平大约退回</span><b>${tao(refund)}</b></div>
-    ${entry == null ? "" : `<div class="box"><span>相对开仓</span><b class="${cls(entry)}">${tao2(entry)} TAO</b></div>`}
-    <div class="strip">${chips || `<span>还没有开仓</span>`}</div>`;
+    <div class="box"><span>匹配仓位</span><b>${rows.length}</b></div>
+    ${shorts.length ? `<div class="box"><span>空单浮动盈亏</span><b class="${cls(pnl)}">${tao2(pnl)} TAO</b></div>
+    <div class="box"><span>空单锁定抵押</span><b>${tao(collateral)}</b></div>
+    <div class="box"><span>空单预计退回</span><b>${tao(refund)}</b></div>` : ""}
+    ${entry == null ? "" : `<div class="box"><span>空单相对开仓</span><b class="${cls(entry)}">${tao2(entry)} TAO</b></div>`}
+    <div class="strip">${chips}</div>`;
 }
 
 function renderPositions() {
   const data = state.positions;
-  const rows = data ? [...data.shorts, ...data.borrows, ...data.longs] : [];
+  const { match, active } = filterFor("trade");
+  const rows = data ? [...data.shorts, ...data.borrows, ...data.longs].filter(match) : [];
   renderOverview(rows);
   $("positions").innerHTML = rows.length
     ? rows.map(positionRow).join("")
-    : `<tr><td colspan="10" class="empty">现在没有持仓。</td></tr>`;
-  drawChart(data ? data.samples : []);
+    : `<tr><td colspan="10" class="empty">${active ? "没有符合筛选的持仓。" : "现在没有持仓。"}</td></tr>`;
+  $("chart").hidden = active;
+  if (!active) drawChart(data ? data.samples : []);
 }
 
 function drawChart(samples) {
@@ -864,13 +1235,15 @@ function drawChart(samples) {
 }
 
 function renderQuote(plan) {
-  const blocked = (plan.reasons && plan.reasons.length ? plan.reasons : plan.violations || [])
+  const reasons = plan.reasons?.length ? plan.reasons : plan.violations || [];
+  if (!plan.ok && !reasons.length) reasons.push("报价没有通过，请核对参数后重试。");
+  const blocked = [...new Set(reasons)]
     .map((item) => `<span class="down">${escapeHtml(item)}</span>`).join("");
   const fee = plan.fee_tao != null ? `<span>手续费 <b>${tao(plan.fee_tao)}</b></span>` : "";
-  const button = plan.ok ? `<button type="button" id="confirm-btn">确认上链</button>` : "";
+  const button = plan.ok ? `<button type="button" id="confirm-btn">确认${plan.action === "close" ? "平仓" : plan.side_label} · SN${plan.netuid}</button>` : "";
   const cells = Object.entries(plan.preview || {}).map(([key, value]) => {
     const label = (plan.labels && plan.labels[key]) || key;
-    return `<span>${escapeHtml(label)} <b>${tao(value)}</b></span>`;
+    return `<span>${escapeHtml(label)} <b>${tao(value, key === "collateral_alpha" ? 9 : 6)}</b></span>`;
   }).join("");
   const actionLabel = plan.action === "close" ? "平仓" : "开仓";
   const shield = plan.shielded === false
@@ -879,7 +1252,21 @@ function renderQuote(plan) {
   const wallet = plan.wallet
     ? `<span>钱包 <b>${escapeHtml(plan.wallet)}</b> ${plan.address ? shortAddress(plan.address) : ""}</span>`
     : "";
-  $("quote").innerHTML = `<b>SN${plan.netuid} · ${plan.side_label}${actionLabel}</b>${wallet}${shield}${cells}${fee}${blocked}${button}`;
+  const network = plan.network === "finney" ? "主网 · 真实 TAO" : "测试网";
+  let risk = "";
+  if (plan.side === "long" && plan.action === "open" && plan.hotkey) {
+    const p = plan.preview || {};
+    const base = Number(p.collateral_alpha);
+    const rate = Number(longMarket?.long_base_rate_bps) / 10000;
+    risk = `<span>抵押热键 ${addressButton({ coldkey: plan.hotkey })}</span>`;
+    if (base > 0 && p.bought_alpha != null) {
+      risk += `<span title="（抵押 α + 新买入 α）÷ 抵押 α">预计杠杆 <b>${(1 + Number(p.bought_alpha) / base).toFixed(2)}×</b></span>`;
+    }
+    if (Number.isFinite(rate) && p.borrowed_tao) {
+      risk += `<span title="借款 × 基础年化 ÷ 365，实际利率会变动">日息估算 <b>${tao(Number(p.borrowed_tao) * rate / 365)} TAO</b></span>`;
+    }
+  }
+  $("quote").innerHTML = `<b>${network} · SN${plan.netuid} · ${plan.side_label}${actionLabel}</b>${wallet}${shield}${cells}${risk}${fee}${blocked}${button}`;
   $("quote").dataset.plan = JSON.stringify({
     side: plan.side,
     action: plan.action,
@@ -888,41 +1275,118 @@ function renderQuote(plan) {
     network: plan.network,
     wallet: plan.wallet,
     address: plan.address,
+    hotkey: plan.hotkey,
+    max_collateral_alpha: plan.hotkey ? plan.preview?.collateral_alpha : undefined,
   });
 }
 
 function renderMarket(market) {
   state.spot = Number(market.spot_price) || 0;
   syncExposureFromAlpha();
+  const buying = state.side === "long";
+  if (buying) {
+    longMarket = market;
+    const select = $("long-hotkey");
+    const previous = select.value;
+    const OptionCtor = orderDoc.defaultView.Option;
+    select.replaceChildren(...market.stakes.map((r) =>
+      new OptionCtor(`${shortAddress(r.hotkey)} · ${tao(r.available, 9)} α`, r.hotkey)));
+    if (!market.stakes.length) select.add(new OptionCtor("该子网暂无质押", market.hotkey || ""));
+    if (previous && market.stakes.some((r) => r.hotkey === previous)) select.value = previous;
+    select.disabled = market.stakes.length < 2;
+    $("long-tools").hidden = false;
+    resetCapacity();
+  }
   $("market").innerHTML = `
     <span>子网 <b>${subnetLabel(market.netuid, market.name)}</b></span>
     <span>价格 <b>${tao(market.spot_price)}</b></span>
     <span>池内 <b>${tao(market.pool_tao)}</b></span>
-    <span>已质押 <b>${tao(market.staked_alpha)}</b></span>
-    <span>还能做空 <b>${tao(market.short_room_tao)}</b></span>`;
+    <span>${buying ? "本子网总质押" : "默认热键质押"} <b>${tao(market.staked_alpha)} α</b></span>
+    ${buying ? `<span>现价折合 <b>≈ ${tao2(Number(market.staked_alpha) * state.spot)} TAO</b></span>
+      <span>子网可用上限 <b>${tao(market.available_alpha)} α</b></span>
+      <span>基础年化 <b>${tao2(market.long_base_rate_bps / 100)}%</b></span>` : ""}
+    ${state.side === "short" ? `<span>还能做空 <b>${tao(market.short_room_tao)}</b></span>`
+      : `<span>池内剩余额度 <b>${tao(market.long_room_tao)} TAO</b></span>`}`;
 }
 
-function renderMarkets(rows) {
-  state.markets = rows;
-  $("markets").innerHTML = rows.map((row) => `
+function resetCapacity() {
+  capacityTicket++;
+  const selected = longMarket?.stakes.find((r) => r.hotkey === $("long-hotkey").value);
+  const available = Number(selected?.available || 0);
+  $("long-max").disabled = !available || !Number(longMarket?.long_room_tao);
+  $("long-capacity").textContent = !available ? "最大做多 0 TAO · 此热键无可用抵押"
+    : $("long-max").disabled ? "最大做多 0 TAO · 池内额度不足" : "";
+}
+
+$("long-hotkey").addEventListener("change", () => {
+  clearPlan();
+  resetCapacity();
+  say("");
+});
+$("long-max").addEventListener("click", async () => {
+  if (!longMarket || state.busy || !matchesWallet(longMarket)) return;
+  const ticket = ++capacityTicket;
+  const hotkey = $("long-hotkey").value;
+  const netuid = longMarket.netuid;
+  $("long-max").disabled = true;
+  $("long-capacity").textContent = "按当前质押测算中…";
+  try {
+    const result = await api(`/api/long-capacity?netuid=${netuid}&hotkey=${encodeURIComponent(hotkey)}`, { timeoutMs: 28000 });
+    if (ticket !== capacityTicket) return;
+    if (!matchesWallet(result) || result.hotkey !== hotkey || result.netuid !== netuid) throw new Error("钱包或热键已变更，请刷新。");
+    $("long-capacity").textContent = `预计最多 ${tao2(result.maximum_tao)} TAO · 含 5% 抵押缓冲，以报价为准`;
+  } catch (error) {
+    if (ticket === capacityTicket) $("long-capacity").textContent = error.message;
+  } finally {
+    if (ticket === capacityTicket) $("long-max").disabled = false;
+  }
+});
+
+function renderMarkets() {
+  const { owner, active, addr, side, subnet } = filterFor("subnets");
+  const held = addr && new Set((marketOwners || []).filter(owner).map((r) => r.netuid));
+  const { key, dir } = state.marketSort;
+  const enabled = state.marketRules?.[side] ?? { long: state.status?.longing_enabled, short: state.status?.shorting_enabled,
+    borrow: state.status?.borrowing_enabled }[side];
+  const minimum = Number(state.marketRules?.minimum ?? state.status?.min_notional_tao ?? 0);
+  const rows = state.markets.filter((row) => {
+    if (!subnet(row) || (held && !held.has(row.netuid))) return false;
+    if (!side) return true;
+    const room = Number(side === "short" ? row.short_room_tao : row.long_room_tao);
+    return enabled !== false && !row.is_dissolving && Number(row.netuid) > 0 && room > 0 && room >= minimum;
+  }).sort((a, b) => (Number(a[key]) - Number(b[key])) * (dir === "asc" ? 1 : -1));
+  document.querySelectorAll("table.subnets th.sortable").forEach((header) => {
+    const active = header.dataset.sort === key;
+    const title = header.textContent.replace(/ [↑↓]$/, "");
+    header.textContent = title + (active ? dir === "asc" ? " ↑" : " ↓" : "");
+    header.setAttribute("aria-sort", active ? dir === "asc" ? "ascending" : "descending" : "none");
+  });
+  const visible = marketPager.slice(rows, state.markets.length);
+  const empty = addr && !marketOwners ? ownerError || "正在查询持仓地址…"
+    : enabled === false ? "该方向暂未开放。" : active ? "没有匹配的子网。" : "没有读到有池子的子网。";
+  $("markets").innerHTML = visible.map(({ row, number }) => `
     <tr data-netuid="${row.netuid}">
-      <td>${subnetLabel(row.netuid, row.name)}</td>
+      <td class="c-index">${number}</td>
+      <td>${subnetPick(row.netuid, row.name)}</td>
       <td>${tao(row.spot_price)}</td>
-      <td>${tao(row.pool_tao)}</td>
+      <td>${tao2(row.pool_tao)}</td>
       <td>${(row.short_base_rate_bps / 100).toFixed(2)}%</td>
-      <td>${tao(row.short_room_tao)}</td>
+      <td>${tao2(row.short_room_tao)}</td>
       <td>${(row.long_base_rate_bps / 100).toFixed(2)}%</td>
-      <td>${tao(row.long_room_tao)}</td>
-    </tr>`).join("") || `<tr><td colspan="7">没有读到有池子的子网。</td></tr>`;
+      <td>${tao2(row.long_room_tao)}</td>
+    </tr>`).join("") || `<tr><td colspan="8" class="empty">${escapeHtml(empty)}</td></tr>`;
 }
 
-function renderHistory(rows) {
+function renderHistory() {
+  const { match, active } = filterFor("history");
+  const rows = state.history.filter(match);
   const names = { short: "做空", borrow: "借贷", long: "做多", open: "开仓", close: "平仓", ended: "链上结束" };
   $("history").innerHTML = rows.length ? rows.map((row) => `
     <article class="history-row">
       <strong>${row.ts.replace("T", " ").replace("+00:00", " UTC")} · ${names[row.side] || row.side} ${names[row.action] || row.action} · 子网 ${row.netuid}</strong>
+      ${row.coldkey ? addressButton(row) : "地址未记录"}
       <p class="hint">${row.success ? "成功" : "失败"}${row.extrinsic_id ? " · " + escapeHtml(row.extrinsic_id) : ""} ${escapeHtml(row.detail.note || row.detail.message || "")}</p>
-    </article>`).join("") : `<p class="empty">还没有从这页提交过。</p>`;
+    </article>`).join("") : `<p class="empty">${active ? "没有匹配的操作。" : "还没有从这页提交过。"}</p>`;
 }
 
 function say(text, kind) {
@@ -931,48 +1395,114 @@ function say(text, kind) {
 }
 
 async function loadMarket() {
-  const market = await api(`/api/market?netuid=${Number($("netuid").value)}`);
-  renderMarket(market);
+  const ticket = ++marketGeneration;
+  const netuid = Number($("netuid").value);
+  if (!Number.isInteger(netuid) || netuid < 1 || netuid > 65535) throw new Error("请输入 1–65535 的子网编号。");
+  const buying = state.side === "long";
+  if (buying) {
+    clearPlan();
+    longMarket = null;
+    capacityTicket++;
+    $("long-tools").hidden = true;
+    $("market").textContent = "正在读取本子网质押及可用抵押…";
+  }
+  try {
+    const market = await api(`/api/market?netuid=${netuid}${buying ? "&collateral=true" : ""}`, { timeoutMs: 20000 });
+    if (buying && (!Array.isArray(market.stakes) || !matchesWallet(market) || market.netuid !== netuid)) {
+      throw new Error("质押信息未匹配，请确认已重启借贷台并刷新。");
+    }
+    if (ticket === marketGeneration && netuid === Number($("netuid").value)) renderMarket(market);
+  } catch (error) {
+    if (ticket === marketGeneration) {
+      clearMarket();
+      $("market").textContent = error.status === 429 ? "节点繁忙，暂未获取价格。可稍后刷新。" : `行情未更新：${error.message}`;
+    }
+  }
 }
 
-async function refresh() {
+async function refresh({ initialStatus = null, manual = false } = {}) {
   if (state.busy) return;
-  if (mineVisible()) return loadRecords("mine");
+  const page = state.page;
+  if (recordPaths[page]) return loadRecords(page, manual);
+  if (refreshing === refreshGen) return;
   const ticket = ++refreshGen;
+  refreshing = ticket;
+  nextPoll = Date.now() + pollMs[page];
   const network = state.network;
   const headers = signing.headers();
-  const [status, positions, history] = await Promise.all([
-    api("/api/status", { headers }),
-    api("/api/positions"),
-    api("/api/history"),
-  ]);
-  if (ticket !== refreshGen) return;
-  if (status.network !== network) return;
-  if (positions.network && positions.network !== network) return;
-  if (history.network && history.network !== network) return;
-  signing.sync(headers, status);
-  state.status = status;
-  state.positions = positions;
-  renderStatus();
-  renderPositions();
-  renderHistory(history.rows);
+  try {
+    if (page === "history") {
+      const history = await api("/api/history", { timeoutMs: 10000 });
+      if (ticket === refreshGen && history.network === network) {
+        state.history = history.rows;
+        renderHistory();
+        rpcNote("");
+      }
+      return;
+    }
+    const status = initialStatus || await api("/api/status", { headers, timeoutMs: 15000 });
+    if (ticket !== refreshGen || status.network !== network || state.busy) return;
+    if (!initialStatus) signing.sync(headers, status);
+    state.status = status;
+    renderStatus();
+    if (status.rpc_warning) return rpcNote(status.rpc_warning);
+    const positions = await api("/api/positions", { timeoutMs: 24000 });
+    if (ticket !== refreshGen || state.busy || (positions.network && positions.network !== network)) return;
+    state.positions = positions;
+    renderStatus();
+    renderPositions();
+    rpcNote(status.backup_reads ? "后台查询使用备用节点" : "");
+  } catch (error) {
+    if (ticket === refreshGen) rpcNote(backgroundError(error));
+  } finally {
+    if (refreshing === ticket) refreshing = null;
+  }
 }
 
-async function previewOpen() {
-  say(state.network === "finney" ? "正在向主网报价…" : "正在向测试网报价…");
-  const plan = await api("/api/preview", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      side: state.side,
-      action: "open",
-      netuid: Number($("netuid").value),
-      amount: $("amount").value.trim(),
-    }),
-  });
+async function previewTrade() {
+  if (state.busy || $("standard-card").hidden) return;
+  showOrderPanel();
+  clearPlan();
+  const ticket = planGeneration;
+  const closing = state.action === "close";
+  const order = {
+    side: state.side,
+    action: closing ? "close" : "open",
+    netuid: Number($("netuid").value),
+  };
+  if (!Number.isInteger(order.netuid) || order.netuid < 1 || order.netuid > 65535) return say("请填写有效的子网编号。", "bad");
+  if (!closing) {
+    order.amount = $("amount").value.trim();
+    if (!/^\d{1,11}(?:\.\d{1,9})?$/.test(order.amount) || Number(order.amount) <= 0) {
+      return say("请输入大于 0 的金额，最多 9 位小数。", "bad");
+    }
+    if (order.side === "long") {
+      if (!longMarket || !matchesWallet(longMarket) || longMarket.netuid !== order.netuid) {
+        return say("请等质押信息加载完成，或点刷新价格重新核对。", "bad");
+      }
+      order.hotkey = $("long-hotkey").value;
+      if (!order.hotkey) return say("该子网暂无可用于抵押的热键。", "bad");
+    }
+  }
+  say(state.network === "finney"
+    ? (closing ? "正在向主网获取平仓报价…" : "正在向主网报价…")
+    : (closing ? "正在向测试网获取平仓报价…" : "正在向测试网报价…"));
+  let plan;
+  try {
+    plan = await api("/api/preview", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(order), timeoutMs: 30000,
+    });
+  } catch (error) {
+    if (ticket === planGeneration) throw error;
+    return;
+  }
+  if (ticket !== planGeneration || state.busy) return;
+  if (!matchesWallet(plan) || plan.side !== order.side || plan.action !== order.action
+      || plan.netuid !== order.netuid || (!closing && (plan.amount !== order.amount || plan.hotkey !== order.hotkey))) {
+    return say("报价与当前交易不匹配，请重新报价。", "bad");
+  }
   renderQuote(plan);
-  const reason = (plan.reasons && plan.reasons.length) ? plan.reasons.join(" ") : "报价没有通过。";
-  say(plan.ok ? "报价好了。确认后才会上链。" : reason, plan.ok ? "good" : "bad");
+  say(plan.ok ? (closing ? "平仓报价好了。确认后加密上链。" : "报价好了。确认后才会上链。") : "", plan.ok ? "good" : "");
 }
 
 const quick = { generation: 0, timer: null, quote: null, pending: Promise.resolve() };
@@ -980,6 +1510,30 @@ const quick = { generation: 0, timer: null, quote: null, pending: Promise.resolv
 function quickInfo(text, kind = "") {
   $("quick-info").className = `hint ${kind}`;
   $("quick-info").textContent = text;
+}
+
+function renderQuickQuote(quote, exposure) {
+  const adjusted = quote.shrunk ? `已缩单 ${exposure} → ${quote.exposure_tao} TAO` : "";
+  const lines = [
+    ["剩余额度", `${quote.room_tao} TAO`],
+    ["卖出数量", `${quote.amount} α`],
+    ["预计所得", `${quote.proceeds_tao} TAO`],
+    ["另锁抵押", `${quote.collateral_tao} TAO`],
+  ];
+  if (quote.fee_tao != null) lines.push(["手续费", `${quote.fee_tao} TAO`]);
+  const shield = `MevShield 加密 · 容差 5% · ${quote.valid_seconds} 秒内有效`;
+  quickInfo(adjusted);
+  for (const [name, value] of [...lines, [shield]]) {
+    const line = orderDoc.createElement("span");
+    line.className = "quote-line";
+    line.textContent = name;
+    if (value) {
+      const number = orderDoc.createElement("b");
+      number.textContent = value;
+      line.append(number);
+    }
+    $("quick-info").append(line);
+  }
 }
 
 function resetQuick(text = "") {
@@ -998,10 +1552,12 @@ function matchesWallet(quote) {
 }
 
 function requestQuickQuote(delay, attempt = 0) {
-  if (state.busy) return;
+  if (state.busy || state.action !== "open" || state.side !== "short") return;
+  showOrderPanel();
   resetQuick();
   const raw = $("quick-netuid").value.trim();
   const netuid = Number(raw);
+  $("netuid").value = raw;
   const exposure = $("quick-exposure").value.trim();
   const shrink = $("quick-shrink").checked;
   const retry = $("quick-retry").checked;
@@ -1044,12 +1600,7 @@ function requestQuickQuote(delay, attempt = 0) {
       $("quick-stop").hidden = true;
       if (quote.status !== "ready" || !quote.token) return resetQuick("报价不完整，未下单。");
       quick.quote = quote;
-      const network = quote.network === "finney" ? "主网 · 真实 TAO" : "测试网";
-      const fee = quote.fee_tao == null ? "" : ` · 手续费 ${quote.fee_tao} TAO`;
-      const adjusted = quote.shrunk ? `已缩单 ${exposure} → ${quote.exposure_tao} TAO · ` : "";
-      quickInfo(`${adjusted}${network} · ${shortAddress(quote.address)} · 剩余 ${quote.room_tao} TAO · 卖出 ${quote.amount} α`
-        + ` · 预计所得 ${quote.proceeds_tao} TAO · 另锁抵押 ${quote.collateral_tao} TAO${fee}`
-        + ` · MevShield 加密 · 容差 5% · ${quote.valid_seconds} 秒内有效`);
+      renderQuickQuote(quote, exposure);
       $("quick-confirm").textContent = `确认开空 SN${netuid} · ${quote.exposure_tao} TAO`;
       $("quick-confirm").hidden = false;
       quick.timer = setTimeout(() => resetQuick("报价已过期，按回车刷新。"), quote.valid_seconds * 1000);
@@ -1062,7 +1613,10 @@ function requestQuickQuote(delay, attempt = 0) {
   }, delay);
 }
 
-$("quick-form").addEventListener("input", () => requestQuickQuote(300));
+$("quick-form").addEventListener("input", () => {
+  highlightSubnet();
+  requestQuickQuote(300);
+});
 $("quick-stop").addEventListener("click", () => resetQuick("已停止等待，未下单。"));
 $("quick-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -1082,9 +1636,15 @@ async function submit(body, { quickOrder, closeOrder } = {}) {
   }
   if (!signing.ready()) return;
   state.busy = true;
+  refreshGen++;
+  // 确认后即撤下旧按钮，即使节点回执不明也不能再次按同一份报价提交。
+  clearPlan();
   resetQuick("输入编号或按回车刷新抢额报价。");
   const notify = closeOrder ? mineMessage : quickOrder ? quickInfo : say;
-  const controls = document.querySelectorAll("button:enabled:not(#wallet-lock), #wallet-select:enabled, #quick-form input:enabled");
+  const controls = [
+    ...document.querySelectorAll("button:enabled:not(#wallet-lock), #wallet-select:enabled"),
+    ...orderDoc.querySelectorAll("#order-panel button:enabled, #order-panel :is(input,select):enabled"),
+  ];
   controls.forEach((control) => { control.disabled = true; });
   const started = Date.now();
   const prefix = closeOrder ? `SN${closeOrder.netuid} 平仓 · ` : quickOrder ? `SN${quickOrder.netuid} 开空 · ` : "";
@@ -1100,11 +1660,11 @@ async function submit(body, { quickOrder, closeOrder } = {}) {
       body: JSON.stringify({ ...body, confirm: true }),
     });
     notify(`${prefix}已上链 ${result.result.extrinsic_id || ""}`.trim(), "good");
+    if (body.side === "long") clearMarket();
     if (closeOrder && mine.data) {
       mine.data.shorts = mine.data.shorts.filter((row) => row.netuid !== closeOrder.netuid);
       renderMine();
     }
-    $("quote").innerHTML = "";
   } catch (error) {
     if (error.status === 423) {
       signing.clear();
@@ -1117,7 +1677,7 @@ async function submit(body, { quickOrder, closeOrder } = {}) {
     signing.consumed();
     state.busy = false;
     controls.forEach((control) => { control.disabled = false; });
-    refresh().catch((error) => say(`持仓刷新失败：${error.message}`, "bad"));
+    refresh({ manual: true });
   }
 }
 
@@ -1133,9 +1693,6 @@ document.querySelector("table.opens").addEventListener("click", (event) => {
   openPager.reset();
   renderOpens();
 });
-for (const id of ["filter-netuid", "filter-addr"]) {
-  $(id).addEventListener("input", () => { openPager.reset(); renderOpens(); });
-}
 document.querySelector("table.closes").addEventListener("click", (event) => {
   const header = event.target.closest("th.sortable");
   if (!header) return;
@@ -1145,26 +1702,28 @@ document.querySelector("table.closes").addEventListener("click", (event) => {
   closePager.reset();
   renderCloses();
 });
-for (const id of ["close-filter-netuid", "close-filter-addr"]) {
-  $(id).addEventListener("input", () => { closePager.reset(); renderCloses(); });
-}
 async function switchNetwork(network) {
   if (state.network === network) return;
   signing.lock();
-  $("quote").innerHTML = "";
+  clearPlan();
+  clearMarket();
   clearMine();
   resetQuick("网络切换后请刷新抢额报价。");
   refreshGen++;
   resetRecords("opens");
   resetRecords("closes");
+  resetRecords("subnets");
   state.network = network;
   state.opens = [];
   state.closes = [];
+  state.markets = [];
+  state.marketRules = null;
+  for (const fields of Object.values(filters)) fields.reset();
+  marketOwners = ownerRequest = null;
+  state.history = [];
+  renderHistory();
+  renderMarkets();
   state.closeScan = null;
-  $("filter-netuid").value = "";
-  $("filter-addr").value = "";
-  $("close-filter-netuid").value = "";
-  $("close-filter-addr").value = "";
   renderCloses();
   state.positions = { shorts: [], borrows: [], longs: [], unrealized_pnl_tao: "0", samples: [], network };
   renderOpens();
@@ -1177,7 +1736,7 @@ async function switchNetwork(network) {
   state.status = status;
   state.network = status.network;
   renderStatus();
-  await Promise.all([refresh(), loadRecords("opens"), loadRecords("closes")]);
+  await refresh({ initialStatus: status });
 }
 document.getElementById("net-test").addEventListener("click", () => switchNetwork("test").catch((error) => {
   setConn(false, "test");
@@ -1187,35 +1746,54 @@ document.getElementById("net-finney").addEventListener("click", () => switchNetw
   setConn(false, "finney");
   say(error.message, "bad");
 }));
-document.querySelectorAll(".pick").forEach((button) => {
+document.querySelectorAll("#dock-sides .pick, #sides .pick").forEach((button) => {
   button.addEventListener("click", () => setSide(button.dataset.side));
+});
+$("trade").addEventListener("input", (event) => {
+  clearPlan();
+  say("");
+  if (event.target.id === "netuid") {
+    $("quick-netuid").value = event.target.value;
+    if (state.action === "open") clearMarket();
+    highlightSubnet();
+  }
+});
+$("trade").addEventListener("submit", (event) => {
+  event.preventDefault();
+  previewTrade().catch((error) => say(error.message, "bad"));
 });
 $("amount").addEventListener("input", syncExposureFromAlpha);
 $("exposure").addEventListener("input", syncAlphaFromExposure);
-$("netuid").addEventListener("change", () => loadMarket().catch((error) => say(error.message, "bad")));
-$("quote-btn").addEventListener("click", () => previewOpen().catch((error) => say(error.message, "bad")));
-$("market-btn").addEventListener("click", () => loadMarket().catch((error) => say(error.message, "bad")));
-$("scan-btn").addEventListener("click", () => {
-  $("scan-btn").disabled = true;
-  api("/api/markets")
-    .then((body) => renderMarkets(body.rows))
-    .catch((error) => say(error.message, "bad"))
-    .finally(() => { $("scan-btn").disabled = false; });
-});
-$("filter").addEventListener("input", () => {
-  const query = $("filter").value.trim().toLowerCase();
-  document.querySelectorAll("#markets tr").forEach((row) => {
-    row.hidden = query !== "" && !row.innerText.toLowerCase().includes(query);
-  });
-});
-$("markets").addEventListener("click", (event) => {
-  const row = event.target.closest("tr[data-netuid]");
-  if (!row) return;
-  $("netuid").value = row.dataset.netuid;
-  showPage("trade");
+$("netuid").addEventListener("change", () => {
+  if (state.action === "close") return;
   loadMarket().catch((error) => say(error.message, "bad"));
 });
+$("quote-btn").addEventListener("click", () => previewTrade().catch((error) => say(error.message, "bad")));
+$("market-btn").addEventListener("click", () => loadMarket().catch((error) => say(error.message, "bad")));
+document.querySelectorAll("#dock-actions [data-action]").forEach((button) => {
+  button.addEventListener("click", () => setAction(button.dataset.action));
+});
+$("panel-hide").addEventListener("click", hideOrderPanel);
+$("panel-pop").addEventListener("click", () => {
+  if (!openOrderWindow()) showOrderPanel();
+});
+$("panel-focus").addEventListener("click", () => focusOrderWindow());
+document.getElementById("panel-show").addEventListener("click", () => {
+  if (orderWindow && !orderWindow.closed) focusOrderWindow();
+  else openOrderWindow() || showOrderPanel();
+});
+document.querySelector("table.subnets").addEventListener("click", (event) => {
+  const header = event.target.closest("th.sortable");
+  if (!header) return;
+  const key = header.dataset.sort;
+  if (state.marketSort.key === key) state.marketSort.dir = state.marketSort.dir === "asc" ? "desc" : "asc";
+  else state.marketSort = { key, dir: key === "netuid" ? "asc" : "desc" };
+  marketPager.reset();
+  renderMarkets();
+});
 document.body.addEventListener("click", async (event) => {
+  const subnet = event.target.closest("[data-pick-netuid], #markets tr[data-netuid]");
+  if (subnet) return pickSubnet(subnet.dataset.pickNetuid ?? subnet.dataset.netuid);
   const copy = event.target.closest("[data-copy]");
   if (copy) {
     const address = copy.dataset.copy;
@@ -1229,19 +1807,11 @@ document.body.addEventListener("click", async (event) => {
     return;
   }
   const close = event.target.closest("[data-close]");
-  if (!close) return;
-  const side = close.dataset.close;
-  const netuid = Number(close.dataset.netuid);
-  api("/api/preview", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ side, action: "close", netuid }),
-  }).then((plan) => {
-    $("netuid").value = netuid;
-    showPage("trade");
-    renderQuote(plan);
-    say("平仓报价在左边，确认后加密上链。", "good");
-  }).catch((error) => say(error.message, "bad"));
+  if (!close || state.busy) return;
+  if (state.page === "mine" && (!mine.data || !matchesWallet(mine.data))) {
+    return mineMessage("钱包已变更，请刷新仓位。", "bad");
+  }
+  quoteClose(close.dataset.close, Number(close.dataset.netuid));
 });
 
 function applyWallet(result) {
@@ -1249,8 +1819,11 @@ function applyWallet(result) {
   signing.clear();
   clearMine();
   resetQuick("钱包切换后请刷新抢额报价。");
-  $("quote").innerHTML = "";
+  clearPlan();
+  clearMarket();
   state.status = { network: state.network, ...state.status, ...result };
+  state.positions = null;
+  renderPositions();
   renderStatus();
 }
 
@@ -1455,22 +2028,32 @@ async function boot() {
     state.status = status;
     state.network = status.network;
     renderStatus();
-    await refresh();
-    loadMarket().catch(() => {});
-    api("/api/markets").then((body) => renderMarkets(body.rows)).catch(() => {});
+    await refresh({ initialStatus: status });
+    if (state.page === "trade") loadMarket().catch(() => {});
   } catch (error) {
     setConn(false, "finney");
-    say(error.message, "bad");
+    rpcNote(backgroundError(error));
   }
 }
 
-setSide("short");
+initFilters();
+try {
+  if (localStorage.getItem("lend.panelHidden") === "1") {
+    $("order-panel").classList.add("is-hidden");
+    state.panelHidden = true;
+  }
+} catch { /* 默认展开 */ }
+syncPanelChrome();
+renderOrderMode();
 boot();
-setInterval(() => {
-  refresh().catch((error) => {
-    setConn(false, state.network);
-    say(error.message, "bad");
-  });
-  loadRecords("opens");
-  loadRecords("closes");
-}, 8000);
+window.addEventListener("pagehide", () => {
+  if (orderWindow && !orderWindow.closed) {
+    try { orderWindow.close(); } catch { /* 忽略 */ }
+  }
+});
+function pollVisiblePage() {
+  if (document.hidden || state.busy || Date.now() < nextPoll) return;
+  refresh();
+}
+document.addEventListener("visibilitychange", pollVisiblePage);
+setInterval(pollVisiblePage, 1000);

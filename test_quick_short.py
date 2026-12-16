@@ -55,7 +55,7 @@ class QuickShortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.args[0].netuid, 28)
         self.assertEqual(call.args[0].alpha.rao, 500_000_000_000)
         self.assertEqual(call.args[0].collateral.rao, 32_500_000_000)
-        self.journal.remember_open.assert_called_once_with("test", "short", 28, self.preview)
+        self.journal.remember_open.assert_called_once_with("test", "short", 28, {**self.preview, "coldkey": "mock"})
 
     async def test_optional_shrink_and_minimum(self):
         self.market["short_room_tao"] = "3"

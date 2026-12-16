@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import journal
 from chain import BittensorError, CloseShort, LendingChain
+from rpc_reads import BackgroundReads
 
 
 class MyShortsTests(unittest.IsolatedAsyncioTestCase):
@@ -27,6 +28,12 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
             _substrate=SimpleNamespace(block_number=AsyncMock(return_value=120)),
             lending=SimpleNamespace(
                 short_positions=AsyncMock(return_value=[self.row]),
+                buy_long_positions=AsyncMock(return_value=[{
+                    "coldkey": "alice", "netuid": 28, "opened_at": 102, "ends_from": 202,
+                    "amount_tao": "10", "collateral_alpha": "52",
+                }]),
+                long_positions=AsyncMock(return_value=[]),
+                quote_close_buy_long=AsyncMock(return_value={"collateral_returned_alpha": "30"}),
                 short_position=AsyncMock(return_value=self.row),
                 quote_close_short=AsyncMock(return_value={"refund_tao": "15.9"}),
             ),
@@ -39,6 +46,7 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
         c.wallet = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address="alice"))
         c.wallet_name = "demo"
         c.write_lock = asyncio.Lock()
+        c._readers = {"test": BackgroundReads(self.client, c.write_lock)}
         c._ensure_signing = Mock(return_value=c.wallet)
         c._close_quote = None
         c._markets, c._markets_at = {}, {}
@@ -57,11 +65,13 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
                     "coldkey,alpha,refund,refund_unit) VALUES (?, ?, 0, '', ?, 'voluntary', 28, ?, '20', '15', 'tao')",
                     (network, i, side, owner),
                 )
-        data = await self.chain.my_shorts()
+        data = await self.chain.positions(personal=True)
         self.client.lending.short_positions.assert_awaited_once_with("alice")
         self.client.lending.quote_close_short.assert_awaited_once_with(28, "alice")
-        self.assertEqual([r["block"] for r in data["closed"]], [0])
-        self.assertEqual(journal.list_closes("test", 1, short_owner="alice"), data["closed"])
+        self.assertEqual([r["block"] for r in data["closed"]], [3, 0])
+        self.assertEqual(journal.list_closes("test", 1, owner="alice"), data["closed"][:1])
+        self.assertEqual(data["longs"][0]["side"], "long")
+        self.assertEqual(data["longs"][0]["quote"]["collateral_returned_alpha"], "30")
         self.assertEqual(len(journal.list_closes("test")), 3)
         self.assertEqual(Decimal(data["shorts"][0]["pnl_tao"]), Decimal("0.9"))
 
@@ -81,6 +91,7 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.args[0].netuid, 28)
         self.assertIs(call.args[1], self.chain.wallet)
         self.assertEqual(journal.history("test")[0]["action"], "close")
+        self.assertEqual(journal.history("test")[0]["coldkey"], "alice")
 
     async def test_replaced_or_missing_position(self):
         for current in (None, {**self.row, "opened_at": 101}, {**self.row, "amount_alpha": "12"}):
@@ -104,7 +115,7 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
     async def test_query_failure_does_not_mean_no_positions(self):
         self.client.lending.short_positions.return_value = None
         with self.assertRaises(BittensorError):
-            await self.chain.my_shorts()
+            await self.chain.positions(personal=True)
 
 
 if __name__ == "__main__":

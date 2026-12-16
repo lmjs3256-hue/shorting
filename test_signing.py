@@ -204,3 +204,16 @@ class SigningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await post("/api/wallets/lock", {}, token))[0], 200)
         self.assertEqual((await post("/api/submit", order, token))[0], 423)
         self.client.execute.assert_awaited_once()
+        limit = RuntimeError("RPC work limit exceeded: wait_timeout")
+        self.client.plan.side_effect = limit
+        code, error = await post("/api/preview", order)
+        self.assertEqual(code, 429)
+        self.assertIn("节点繁忙", error["detail"])
+        self.client.plan.side_effect = None
+        self.client.execute.reset_mock()
+        self.client.execute.side_effect = limit
+        _, auth = await post(url, payload)
+        code, error = await post("/api/submit", order, auth["token"])
+        self.assertEqual(code, 502)
+        self.assertIn("不要重复提交", error["detail"])
+        self.client.execute.assert_awaited_once()

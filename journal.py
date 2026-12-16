@@ -321,6 +321,7 @@ def history(network: str, limit: int = 30) -> list[dict]:
                 "detail": json.loads(row["detail"]),
             }
         )
+        items[-1]["coldkey"] = items[-1]["detail"].get("coldkey", "")
     return items
 
 
@@ -377,10 +378,10 @@ def save_closes(rows: list[dict]) -> None:
         )
 
 
-def list_closes(network: str, limit: int = 1000, *, short_owner: str | None = None) -> list[dict]:
-    # 先按完整地址和方向筛选，再取最近记录，避免全网的 LIMIT 挤掉自己的空单。
-    owner_clause = "" if short_owner is None else " AND coldkey = ? AND side = 'short'"
-    params = (network, limit) if short_owner is None else (network, short_owner, limit)
+def list_closes(network: str, limit: int = 1000, *, owner: str | None = None) -> list[dict]:
+    # 先按完整地址筛选，再取最近记录，避免全网的 LIMIT 挤掉自己的仓位。
+    owner_clause = "" if owner is None else " AND coldkey = ?"
+    params = (network, limit) if owner is None else (network, owner, limit)
     with _connect() as conn:
         rows = conn.execute(
             f"""
