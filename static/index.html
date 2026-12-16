@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>测试网借贷</title>
+  <link rel="stylesheet" href="/static/app.css?v=16" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div id="conn" class="conn">
+      <span class="lamp"></span>
+      <span id="conn-text">测试网 · 连接中</span>
+    </div>
+    <p class="eyebrow">test1</p>
+    <strong class="brand">借贷</strong>
+    <div class="net-switch">
+      <button type="button" id="net-test" class="net is-on">测试网</button>
+      <button type="button" id="net-finney" class="net">主网</button>
+    </div>
+    <p class="hint" id="net-note"></p>
+    <nav>
+      <button type="button" class="nav is-on" data-nav="trade">开仓</button>
+      <button type="button" class="nav" data-nav="opens">未平仓</button>
+      <button type="button" class="nav" data-nav="subnets">可交易子网</button>
+      <button type="button" class="nav" data-nav="history">记录</button>
+    </nav>
+  </aside>
+
+  <div class="workspace">
+    <section data-page="trade">
+      <div class="toolbar">
+        <h1>开仓</h1>
+        <div id="stats" class="metrics"></div>
+        <div class="switches" id="switches"></div>
+      </div>
+      <section class="card order">
+        <form id="trade" class="order-bar">
+          <label class="field sn">子网
+            <input id="netuid" type="number" min="1" value="1" required />
+          </label>
+          <div class="sides" id="sides">
+            <button type="button" class="pick is-on" data-side="short">做空</button>
+            <button type="button" class="pick" data-side="borrow">借贷</button>
+            <button type="button" class="pick" data-side="long">做多</button>
+          </div>
+          <label class="field" id="amount-label"><span id="amount-name">卖出 alpha</span>
+            <input id="amount" type="text" inputmode="decimal" value="12000" required />
+          </label>
+          <label class="field" id="exposure-label">TAO 敞口
+            <input id="exposure" type="text" inputmode="decimal" placeholder="按现价" />
+          </label>
+          <div class="row actions">
+            <button type="button" id="quote-btn">看报价</button>
+            <button type="button" id="market-btn" class="ghost">刷新价格</button>
+          </div>
+        </form>
+        <p class="hint" id="amount-hint">敞口按当前价格估算。上链按 alpha 数量，平仓只能整笔。</p>
+        <div id="market" class="strip"></div>
+        <div id="quote" class="strip"></div>
+        <p id="message" class="message"></p>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2>盈亏总览</h2>
+          <span>每 8 秒刷新 · 按现在平仓估算</span>
+        </div>
+        <div id="pnl-overview" class="overview"></div>
+        <h3 class="chart-title">各子网开仓盈亏</h3>
+        <div class="table-wrap">
+          <table class="positions">
+            <thead>
+              <tr>
+                <th>方向</th>
+                <th>子网</th>
+                <th>数量</th>
+                <th>敞口</th>
+                <th>抵押</th>
+                <th>平仓退回</th>
+                <th>盈亏</th>
+                <th>年化</th>
+                <th>自动结束</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="positions"></tbody>
+          </table>
+        </div>
+        <canvas id="chart" width="1100" height="72"></canvas>
+      </section>
+    </section>
+
+    <section data-page="opens" hidden>
+      <header class="top">
+        <h1>已开仓位</h1>
+        <button type="button" id="opens-refresh" class="ghost">刷新</button>
+      </header>
+      <section class="card opens-card">
+        <div class="table-wrap">
+          <table class="opens">
+            <thead>
+              <tr>
+                <th class="c-side">方向</th>
+                <th class="sortable c-net" data-sort="netuid">子网</th>
+                <th class="c-addr">地址</th>
+                <th class="c-qty">数量</th>
+                <th class="sortable c-amt" data-sort="proceeds_tao">开空金额</th>
+                <th class="c-col">抵押</th>
+                <th class="sortable c-room" data-sort="room_tao">剩余额度</th>
+                <th class="sortable c-pnl" data-sort="pnl_tao">盈亏</th>
+                <th class="sortable c-time" data-sort="opened_at">开仓时间</th>
+              </tr>
+            </thead>
+            <tbody id="opens"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section data-page="subnets" hidden>
+      <header class="top"><h1>可交易子网</h1></header>
+      <section class="card">
+        <div class="card-head">
+          <input id="filter" type="text" placeholder="筛选编号或名称" />
+          <button type="button" id="scan-btn" class="ghost">刷新列表</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>子网</th>
+                <th>alpha 价格</th>
+                <th>池内 TAO</th>
+                <th>做空年化</th>
+                <th>还能做空</th>
+                <th>借贷年化</th>
+                <th>还能借</th>
+              </tr>
+            </thead>
+            <tbody id="markets"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section data-page="history" hidden>
+      <header class="top"><h1>记录</h1></header>
+      <section class="card">
+        <div id="history" class="stack"></div>
+      </section>
+    </section>
+  </div>
+
+  <script src="/static/app.js?v=16"></script>
+</body>
+</html>
