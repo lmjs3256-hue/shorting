@@ -235,6 +235,10 @@ async function api(path, options = {}) {
     if (error && error.name === "AbortError") {
       throw new Error(`请求超时（${Math.round(wait / 1000)} 秒）。服务可能卡住，请用桌面快捷方式重开后再试。`);
     }
+    // fetch 网络层失败（服务停了 / 端口不通）会抛 TypeError，原始信息是英文的 Failed to fetch。
+    if (error instanceof TypeError) {
+      throw new Error("连不上本机服务（Failed to fetch）。请确认桌面「做空借贷」还在运行；停了就重新双击启动，再刷新页面。");
+    }
     throw error;
   } finally {
     if (timer != null) window.clearTimeout(timer);
@@ -1251,6 +1255,13 @@ function setConn(ok, network) {
   box.classList.toggle("bad", !ok);
   const name = network === "finney" ? "主网" : "测试网";
   $("conn-text").textContent = ok ? `${name} · 已连接` : `${name} · 未连接`;
+  // 悬浮交易窗口头部也显示同一盏灯（移到桌面后也能看到连接状态）。
+  const dock = $("dock-conn");
+  if (dock) {
+    dock.classList.toggle("ok", ok);
+    dock.classList.toggle("bad", !ok);
+    dock.title = ok ? `${name} · 已连接` : `${name} · 未连接`;
+  }
 }
 
 function shortAddr(address) {

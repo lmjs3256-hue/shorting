@@ -47,6 +47,13 @@ button:disabled { opacity: 0.45; cursor: wait; }
 }
 .conn.ok .lamp { background: #3dd68c; box-shadow: 0 0 8px #3dd68c; }
 .conn.bad .lamp { background: #ff7b72; box-shadow: 0 0 8px #ff7b72; }
+/* 悬浮交易窗口头部的连接指示灯，与侧栏灯同色同义 */
+.dock-conn { display: inline-flex; align-items: center; gap: 5px; }
+#dock-conn { width: 8px; height: 8px; }
+#dock-conn.ok { background: #3dd68c; box-shadow: 0 0 6px #3dd68c; }
+#dock-conn.bad { background: #ff7b72; box-shadow: 0 0 6px #ff7b72; }
+/* 所有按钮统一的按压反馈：按下即下沉，像按键被按下去 */
+button:not(:disabled):active { transform: translateY(1px); }
 #rpc-note { color: var(--amber); font-size: 0.78rem; line-height: 1.5; overflow-wrap: anywhere; }
 
 .sidebar {
