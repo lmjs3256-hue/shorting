@@ -22,7 +22,80 @@ const state = {
 
 let orderDoc = document;
 let orderWindow = null;
+let orderWindowWatch = null;
+const ORDER_WINDOW_BOUNDS_KEY = "lend.orderWindowBounds";
+const ORDER_WINDOW_DEFAULTS = { width: 400, height: 760 };
 const $ = (id) => orderDoc.getElementById(id) || document.getElementById(id);
+
+function loadOrderWindowBounds() {
+  const screenW = Number(window.screen?.availWidth) || Number(window.screen?.width) || 1920;
+  const screenH = Number(window.screen?.availHeight) || Number(window.screen?.height) || 1080;
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(ORDER_WINDOW_BOUNDS_KEY) || "null"); } catch { /* 用默认 */ }
+  const width = Math.min(Math.max(Number(raw?.width) || ORDER_WINDOW_DEFAULTS.width, 280), screenW);
+  const height = Math.min(Math.max(Number(raw?.height) || ORDER_WINDOW_DEFAULTS.height, 320), screenH);
+  let left = Number(raw?.left);
+  let top = Number(raw?.top);
+  if (!Number.isFinite(left) || !Number.isFinite(top)) return { width, height, left: null, top: null };
+  left = Math.min(Math.max(Math.round(left), 0), Math.max(0, screenW - 80));
+  top = Math.min(Math.max(Math.round(top), 0), Math.max(0, screenH - 80));
+  return { width, height, left, top };
+}
+
+function saveOrderWindowBounds(win = orderWindow) {
+  if (!win || win.closed) return;
+  const width = Number(win.outerWidth || win.innerWidth);
+  const height = Number(win.outerHeight || win.innerHeight);
+  const left = Number(win.screenX ?? win.screenLeft);
+  const top = Number(win.screenY ?? win.screenTop);
+  if (![width, height, left, top].every(Number.isFinite)) return;
+  if (width < 80 || height < 80) return;
+  try {
+    localStorage.setItem(ORDER_WINDOW_BOUNDS_KEY, JSON.stringify({
+      width: Math.round(width), height: Math.round(height), left: Math.round(left), top: Math.round(top),
+    }));
+  } catch { /* 无存储时仍可用 */ }
+}
+
+function orderWindowFeatures(bounds = loadOrderWindowBounds()) {
+  const parts = [
+    "popup=yes",
+    `width=${Math.round(bounds.width)}`,
+    `height=${Math.round(bounds.height)}`,
+    "resizable=yes",
+    "scrollbars=yes",
+  ];
+  if (bounds.left != null && bounds.top != null) {
+    parts.push(`left=${Math.round(bounds.left)}`, `top=${Math.round(bounds.top)}`);
+  }
+  return parts.join(",");
+}
+
+function applyOrderWindowBounds(win, bounds = loadOrderWindowBounds()) {
+  if (!win || win.closed) return;
+  try {
+    if (bounds.left != null && bounds.top != null) win.moveTo(Math.round(bounds.left), Math.round(bounds.top));
+  } catch { /* 部分浏览器禁止 moveTo */ }
+  try {
+    win.resizeTo(Math.round(bounds.width), Math.round(bounds.height));
+  } catch { /* 忽略 */ }
+}
+
+function watchOrderWindow(win) {
+  if (orderWindowWatch) {
+    clearInterval(orderWindowWatch);
+    orderWindowWatch = null;
+  }
+  if (!win) return;
+  orderWindowWatch = setInterval(() => {
+    if (!orderWindow || orderWindow.closed || orderWindow !== win) {
+      clearInterval(orderWindowWatch);
+      orderWindowWatch = null;
+      return;
+    }
+    saveOrderWindowBounds(win);
+  }, 1000);
+}
 
 function escapeHtml(text) {
   return String(text).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
@@ -856,6 +929,11 @@ function focusOrderWindow() {
 function dockOrderWindow() {
   const panel = $("order-panel");
   const win = orderWindow;
+  saveOrderWindowBounds(win);
+  if (orderWindowWatch) {
+    clearInterval(orderWindowWatch);
+    orderWindowWatch = null;
+  }
   orderWindow = null;
   orderDoc = document;
   if (panel.parentElement !== document.body) document.body.append(panel);
@@ -876,11 +954,13 @@ function openOrderWindow() {
   }
   let win;
   try {
-    win = window.open("", "lend-order", "popup=yes,width=400,height=760,resizable=yes,scrollbars=yes");
+    const bounds = loadOrderWindowBounds();
+    win = window.open("", "lend-order", orderWindowFeatures(bounds));
     if (!win || win.closed) {
       say("浏览器拦截了弹窗。请允许本站弹窗后，再点「移到桌面」。", "bad");
       return false;
     }
+    applyOrderWindowBounds(win, bounds);
     const doc = win.document;
     doc.open();
     doc.write("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>借贷交易</title></head><body class=\"order-popout\"></body></html>");
@@ -901,14 +981,20 @@ function openOrderWindow() {
     try { localStorage.setItem("lend.panelHidden", "0"); } catch { /* 忽略 */ }
     doc.addEventListener("click", onOrderDocumentClick);
     win.addEventListener("pagehide", () => {
+      saveOrderWindowBounds(win);
       if (orderWindow === win) dockOrderWindow();
     }, { once: true });
+    watchOrderWindow(win);
     syncPanelChrome();
     try { win.focus(); } catch { /* 忽略 */ }
     return true;
   } catch {
     if (orderWindow === win) orderWindow = null;
     orderDoc = document;
+    if (orderWindowWatch) {
+      clearInterval(orderWindowWatch);
+      orderWindowWatch = null;
+    }
     try { win?.close(); } catch { /* 忽略 */ }
     if ($("order-panel").parentElement !== document.body) document.body.append($("order-panel"));
     say("无法打开桌面交易窗口，已留在本页。", "bad");
@@ -2053,6 +2139,7 @@ renderOrderMode();
 boot();
 window.addEventListener("pagehide", () => {
   if (orderWindow && !orderWindow.closed) {
+    saveOrderWindowBounds(orderWindow);
     try { orderWindow.close(); } catch { /* 忽略 */ }
   }
 });

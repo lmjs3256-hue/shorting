@@ -22,15 +22,41 @@ async function setup(t, encrypted = true) {
   });
   t.after(() => window.close());
   const popups = [];
-  window.open = () => {
+  const opens = [];
+  Object.defineProperty(window, "screen", {
+    value: { availWidth: 1920, availHeight: 1080, width: 1920, height: 1080 },
+    configurable: true,
+  });
+  window.open = (_url, _name, features = "") => {
+    opens.push(String(features || ""));
     const child = new JSDOM("<!DOCTYPE html><html><head></head><body></body></html>", {
       url: "http://127.0.0.1:8771/trade-panel",
     });
     const win = child.window;
     let closed = false;
+    let left = 0;
+    let top = 0;
+    let width = 400;
+    let height = 760;
+    const read = (key, fallback) => {
+      const match = String(features).match(new RegExp(`${key}=(-?\\d+)`));
+      return match ? Number(match[1]) : fallback;
+    };
+    left = read("left", left);
+    top = read("top", top);
+    width = read("width", width);
+    height = read("height", height);
     Object.defineProperty(win, "closed", { get: () => closed, configurable: true });
+    Object.defineProperty(win, "screenX", { get: () => left, configurable: true });
+    Object.defineProperty(win, "screenY", { get: () => top, configurable: true });
+    Object.defineProperty(win, "screenLeft", { get: () => left, configurable: true });
+    Object.defineProperty(win, "screenTop", { get: () => top, configurable: true });
+    Object.defineProperty(win, "outerWidth", { get: () => width, configurable: true });
+    Object.defineProperty(win, "outerHeight", { get: () => height, configurable: true });
     win.close = () => { closed = true; };
     win.focus = () => {};
+    win.moveTo = (x, y) => { left = x; top = y; };
+    win.resizeTo = (w, h) => { width = w; height = h; };
     popups.push(win);
     t.after(() => { try { win.close(); child.window.close(); } catch { /* 忽略 */ } });
     return win;
@@ -82,7 +108,7 @@ async function setup(t, encrypted = true) {
     $(selector).value = value;
     $(selector).dispatchEvent(new window.Event(type, { bubbles: true }));
   };
-  return { $, click, input, calls, window };
+  return { $, click, input, calls, window, opens, popups };
 }
 
 test("后台限流显示在连接区，不覆盖交易回执；恢复后自动清除", async (t) => {
@@ -136,6 +162,27 @@ test("提交时限流只提示核实，不重发交易", async (t) => {
   assert.equal(count, 1);
   assert.match($("#message").textContent, /不要重复提交/);
   assert.equal($("#confirm-btn"), null);
+});
+
+test("桌面交易窗记住上次位置，收回时写回本地", async (t) => {
+  const { $, click, window, opens, popups } = await setup(t);
+  window.localStorage.setItem("lend.orderWindowBounds", JSON.stringify({
+    left: 128, top: 96, width: 420, height: 700,
+  }));
+  await click("#panel-pop");
+  assert.match(opens.at(-1), /left=128/);
+  assert.match(opens.at(-1), /top=96/);
+  assert.match(opens.at(-1), /width=420/);
+  assert.match(opens.at(-1), /height=700/);
+  const popup = popups.at(-1);
+  popup.moveTo(220, 180);
+  popup.resizeTo(440, 720);
+  await click("#panel-hide");
+  const saved = JSON.parse(window.localStorage.getItem("lend.orderWindowBounds"));
+  assert.equal(saved.left, 220);
+  assert.equal(saved.top, 180);
+  assert.equal(saved.width, 440);
+  assert.equal(saved.height, 720);
 });
 
 test("交易面板可移到独立窗口；点子网不跳页、不提交；可收回", async (t) => {
