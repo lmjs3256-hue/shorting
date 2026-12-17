@@ -57,11 +57,31 @@ if (Test-Path -LiteralPath $versionFile) {
 
 Write-Step "【启动】版本 $ver · http://127.0.0.1:8771" "Green"
 Write-Step "【启动】已结束旧进程，正在拉起新进程…" "Green"
-Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -Command `"Start-Sleep 2; Start-Process http://127.0.0.1:8771`""
-& $py -m uvicorn server:app --host 127.0.0.1 --port 8771
-$code = $LASTEXITCODE
-if ($code -ne 0) {
-  Write-Step "【启动】服务已退出，代码 $code" "Red"
+
+# 启动说明：uvicorn 的日志走 stderr，PowerShell 5.1 会把 stderr 渲染成红色报错文本（假报错）。
+# 因此改为脱离窗口启动（Start-Process），日志落文件，脚本结束后服务仍存活；窗口被关闭不影响服务。
+$logOut = Join-Path $env:TEMP "uvicorn-8771.out.log"
+$logErr = Join-Path $env:TEMP "uvicorn-8771.err.log"
+$serverArgs = '-m uvicorn server:app --host 127.0.0.1 --port 8771'
+Start-Process -FilePath $py -ArgumentList $serverArgs -WindowStyle Hidden -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+
+# 等待服务监听（最多 20 秒）
+$deadline = (Get-Date).AddSeconds(20)
+while ((Get-Date) -lt $deadline) {
+  $busy = netstat -ano | Select-String ":8771" | Select-String "LISTENING"
+  if ($busy) { break }
+  Start-Sleep -Seconds 1
+}
+
+if (netstat -ano | Select-String ":8771" | Select-String "LISTENING") {
+  Write-Step "【启动成功】服务已运行（脱离窗口）· http://127.0.0.1:8771" "Green"
+  Start-Sleep -Seconds 1
+  Start-Process "http://127.0.0.1:8771"
+  exit 0
+} else {
+  Write-Step "【启动失败】服务未监听 8771，最近日志如下：" "Red"
+  if (Test-Path -LiteralPath $logErr) { Get-Content $logErr -Tail 15 | ForEach-Object { Write-Host $_ } }
+  if (Test-Path -LiteralPath $logOut) { Get-Content $logOut -Tail 15 | ForEach-Object { Write-Host $_ } }
   Read-Host "按回车退出"
-  exit $code
+  exit 1
 }
