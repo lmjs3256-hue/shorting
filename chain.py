@@ -29,6 +29,30 @@ from bittensor.signing import Signer
 import journal
 from rpc_reads import BackgroundReads, RpcBusy, collect, throttle_delay
 
+
+def _patch_lending_short_record() -> None:
+    """新运行时仓位结构已去掉 overdue；旧 SDK 硬读该键会导致我的仓位刷新 500。"""
+    try:
+        from bittensor.reads import lending as lending_reads
+    except ImportError:
+        return
+    current = lending_reads._short_record
+    if getattr(current, "_lend_overdue_patched", False):
+        return
+    original = current
+
+    def _short_record(view, coldkey, info):
+        position = info.get("position") if isinstance(info, dict) else None
+        if isinstance(position, dict) and "overdue" not in position:
+            info = {**info, "position": {**position, "overdue": False}}
+        return original(view, coldkey, info)
+
+    _short_record._lend_overdue_patched = True  # type: ignore[attr-defined]
+    lending_reads._short_record = _short_record
+
+
+_patch_lending_short_record()
+
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
@@ -1125,6 +1149,7 @@ class LendingChain:
         entry_pnl = None
         if quote and saved and saved.get("coldkey") == row["coldkey"] and saved.get("collateral_tao"):
             entry_pnl = refund - _num(saved["collateral_tao"])
+        ends_from = int(row.get("ends_from") or 0)
         row.update(
             {
                 "side": "short",
@@ -1133,8 +1158,9 @@ class LendingChain:
                 "pnl_tao": None if pnl is None else format(pnl, "f"),
                 "pnl_vs_entry_tao": None if entry_pnl is None else format(entry_pnl, "f"),
                 "entry": saved,
-                "blocks_left": max(int(row["ends_from"]) - block, 0),
-                "seconds_left": max(int(row["ends_from"]) - block, 0) * 12,
+                "blocks_left": max(ends_from - block, 0),
+                "seconds_left": max(ends_from - block, 0) * 12,
+                "overdue": bool(row.get("overdue")) or (ends_from > 0 and block >= ends_from),
             }
         )
         return row
@@ -1156,6 +1182,7 @@ class LendingChain:
         alpha_pnl = None
         if quote and saved and saved.get("coldkey") == address and saved.get("collateral_alpha"):
             alpha_pnl = _num(quote.get("collateral_returned_alpha")) - _num(saved["collateral_alpha"])
+        ends_from = int(row.get("ends_from") or 0)
         row.update(
             {
                 "side": side,
@@ -1163,8 +1190,9 @@ class LendingChain:
                 "quote_error": quote_error,
                 "pnl_alpha": None if alpha_pnl is None else format(alpha_pnl, "f"),
                 "entry": saved,
-                "blocks_left": max(int(row["ends_from"]) - block, 0),
-                "seconds_left": max(int(row["ends_from"]) - block, 0) * 12,
+                "blocks_left": max(ends_from - block, 0),
+                "seconds_left": max(ends_from - block, 0) * 12,
+                "overdue": bool(row.get("overdue")) or (ends_from > 0 and block >= ends_from),
             }
         )
         return row

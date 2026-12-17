@@ -117,6 +117,23 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BittensorError):
             await self.chain.positions(personal=True)
 
+    def test_short_record_tolerates_missing_overdue(self):
+        from bittensor.reads import lending as lending_reads
+
+        view = SimpleNamespace(balance=lambda amount, netuid: amount)
+        info = {
+            "netuid": 66,
+            "position": {
+                "q": 1, "proceeds": 2, "collateral": 3, "opened_at": 10,
+                "charge_by": 20, "kind": "Lift", "lifted_tao": 2,
+            },
+            "notional": 2, "rate_bps": 100, "ends_from": 30, "ends_by": 40,
+            "custody": "custody",
+        }
+        row = lending_reads._short_record(view, "alice", info)
+        self.assertEqual(row["netuid"], 66)
+        self.assertFalse(row["overdue"])
+
 
 if __name__ == "__main__":
     unittest.main()
