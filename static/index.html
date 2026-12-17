@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>借贷</title>
-  <link rel="stylesheet" href="/static/app.css?v=47" />
+  <link rel="stylesheet" href="/static/app.css?v=48" />
 </head>
 <body>
   <aside class="sidebar">
@@ -14,7 +14,10 @@
     </div>
     <span id="rpc-note" class="hint" role="status" hidden></span>
     <p class="eyebrow" id="wallet-label">开仓地址</p>
-    <strong class="brand">借贷</strong>
+    <div class="brand-row">
+      <strong class="brand">借贷</strong>
+      <span class="app-version" id="app-version" title="当前程序版本">v48</span>
+    </div>
     <button type="button" id="panel-show" class="ghost wallet-btn">交易窗口</button>
     <label class="wallet-field">当前钱包
       <select id="wallet-select"></select>
@@ -388,6 +391,6 @@
     <p id="message" class="message" role="status"></p>
   </div>
   <div id="copy-notice" role="status" aria-live="polite" hidden></div>
-  <script src="/static/app.js?v=47"></script>
+  <script src="/static/app.js?v=48"></script>
 </body>
 </html>

@@ -63,7 +63,20 @@ button:disabled { opacity: 0.45; cursor: wait; }
   gap: 8px;
   overflow-y: auto;
 }
+.brand-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
 .brand { font-size: 1.35rem; }
+.app-version {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
 .wallet-field {
   display: grid;
   gap: 4px;
