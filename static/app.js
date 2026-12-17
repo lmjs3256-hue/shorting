@@ -1868,6 +1868,12 @@ $("quick-confirm").addEventListener("click", () => {
   const quote = quick.quote;
   if (state.busy || !quote) return;
   if (!matchesWallet(quote)) return resetQuick("网络或钱包已变更，请刷新报价。");
+  if (!signing.ready()) {
+    // 解锁对话框在主页面；交易面板若在悬浮/桌面窗口里，对话框会被挡在后面看不见。
+    if (orderDoc === document) return; // 主页面：ready() 已弹出解锁对话框，等解锁即可。
+    try { if (window.opener && !window.opener.closed) window.opener.focus(); } catch { /* 忽略 */ }
+    return quickInfo("交易还没解锁：请回到主页面点「解锁交易」，输入密码后再来确认开空。", "bad");
+  }
   submit({ token: quote.token }, { quickOrder: quote }).catch((error) => quickInfo(error.message, "bad"));
 });
 
@@ -1876,7 +1882,15 @@ async function submit(body, { quickOrder, closeOrder } = {}) {
   if (!quickOrder && !closeOrder && !matchesWallet(body)) {
     throw new Error("网络或钱包已变更，请重新报价。");
   }
-  if (!signing.ready()) return;
+  if (!signing.ready()) {
+    // 快速开空在调用前已单独提示；这里兜底标准开仓与平仓流程。
+    // 解锁对话框在主页面，悬浮/桌面窗口里看不见，明确提示并把主页面带到前台。
+    if (orderDoc !== document) {
+      try { if (window.opener && !window.opener.closed) window.opener.focus(); } catch { /* 忽略 */ }
+      say("交易还没解锁：请回到主页面点「解锁交易」，输入密码解锁后再确认。", "bad");
+    }
+    return;
+  }
   state.busy = true;
   refreshGen++;
   // 确认后即撤下旧按钮，即使节点回执不明也不能再次按同一份报价提交。
@@ -1904,6 +1918,7 @@ async function submit(body, { quickOrder, closeOrder } = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json", ...signing.headers() },
       body: JSON.stringify({ ...body, confirm: true }),
+      timeoutMs: 60000,
     });
     notify(`${prefix}已上链 ${result.result.extrinsic_id || ""}`.trim(), "good");
     if (body.side === "long") clearMarket();

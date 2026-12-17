@@ -1,4 +1,4 @@
-# Bittensor 做空借贷控制台 · v56
+# Bittensor 做空借贷控制台 · v57
 
 Windows 本机网页，用于查看子网额度、查询仓位、报价、做空、做多和借贷。各方向以链上开关为准。**默认打开主网，确认交易会使用真实资金。** 练习前先切到「测试网」，并核对左上角网络及当前钱包。
 
@@ -20,8 +20,8 @@ GitHub `main` 已含最新版时，远端仍看不到新版本、或「我的仓
 1. 确认下载/克隆的是仓库 [lmjs3256-hue/shorting](https://github.com/lmjs3256-hue/shorting) 的 `main`，打开本地 `CHANGELOG.md` 顶部应是当前版本。
 2. 把新文件放到**桌面快捷方式「做空借贷」实际打开的那个文件夹**（里面要有 `start.bat`、`server.py`、`chain.py`、`static/`），不要另开一份目录却继续跑旧路径。
 3. 确认没有在途交易后，双击该目录的 **`启动做空借贷.bat`**（或桌面「启动做空借贷」）。不要只刷新浏览器。中文提示在 PowerShell 窗口里，不会再因 GBK 把 bat 拆成假命令。
-4. 浏览器打开 <http://127.0.0.1:8771>，按 `Ctrl+F5`。左侧「借贷」旁应显示 **v56**（连接成功后以后端 `app_version` 为准）。
-5. 若 `/api/positions` 或「我的仓位」仍 500：打开 `http://127.0.0.1:8771/api/status` 看 `app_version`。没有该字段或不是 v56，说明还在跑旧代码。本机需已安装 `D:\lend-venv\Scripts\python.exe`。
+4. 浏览器打开 <http://127.0.0.1:8771>，按 `Ctrl+F5`。左侧「借贷」旁应显示 **v57**（连接成功后以后端 `app_version` 为准）。
+5. 若 `/api/positions` 或「我的仓位」仍 500：打开 `http://127.0.0.1:8771/api/status` 看 `app_version`。没有该字段或不是 v57，说明还在跑旧代码。本机需已安装 `D:\lend-venv\Scripts\python.exe`。
 
 ## 钱包
 
