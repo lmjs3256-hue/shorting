@@ -205,6 +205,25 @@ body.order-popout #order-panel.order-float {
 #order-panel .order-bar .field { width: auto; min-width: 0; color: var(--muted); font-size: 0.82rem; }
 #order-panel .order-bar .field input { font-size: 1rem; padding: 9px; }
 #order-panel .order-bar > :not(.field) { grid-column: 1 / -1; }
+#order-panel #quick-form .field { grid-column: 1 / -1; }
+#order-panel .exposure-field { display: grid; gap: 6px; }
+#order-panel .exposure-field > label { display: block; font-size: inherit; color: inherit; }
+#order-panel .exposure-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: stretch; }
+#order-panel .exposure-pick {
+  flex: 0 0 auto;
+  padding: 8px 9px;
+  font-size: 0.88rem;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+#order-panel .order-bar .field.exposure-field input {
+  width: 0;
+  flex: 1 1 76px;
+  min-width: 72px;
+  font-size: 0.96rem;
+  padding: 8px 9px;
+}
 #order-panel .order-bar .actions button { flex: 1; padding-inline: 4px; }
 #order-panel .quick-options { gap: 9px; }
 #order-panel .quick-options label { font-size: 0.8rem; }

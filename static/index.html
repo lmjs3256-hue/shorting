@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>借贷</title>
-  <link rel="stylesheet" href="/static/app.css?v=54" />
+  <link rel="stylesheet" href="/static/app.css?v=55" />
 </head>
 <body>
   <aside class="sidebar">
@@ -16,7 +16,7 @@
     <p class="eyebrow" id="wallet-label">开仓地址</p>
     <div class="brand-row">
       <strong class="brand">借贷</strong>
-      <span class="app-version" id="app-version" title="当前运行中的程序版本">v54</span>
+      <span class="app-version" id="app-version" title="当前运行中的程序版本">v55</span>
     </div>
     <button type="button" id="panel-show" class="ghost wallet-btn">交易窗口</button>
     <label class="wallet-field">当前钱包
@@ -343,9 +343,16 @@
         <label class="field sn">子网编号
           <input id="quick-netuid" type="text" inputmode="numeric" placeholder="如 28" autocomplete="off" required />
         </label>
-        <label class="field">目标敞口（TAO）
-          <input id="quick-exposure" type="text" inputmode="decimal" value="10" autocomplete="off" required />
-        </label>
+        <div class="field exposure-field">
+          <label for="quick-exposure">目标敞口（TAO）</label>
+          <div class="exposure-row" id="quick-exposure-row" role="group" aria-label="快捷开空敞口">
+            <button type="button" class="pick exposure-pick is-on" data-exposure="10" aria-pressed="true">10T</button>
+            <button type="button" class="pick exposure-pick" data-exposure="20" aria-pressed="false">20T</button>
+            <button type="button" class="pick exposure-pick" data-exposure="30" aria-pressed="false">30T</button>
+            <button type="button" class="pick exposure-pick" data-exposure="50" aria-pressed="false">50T</button>
+            <input id="quick-exposure" type="text" inputmode="decimal" value="10" placeholder="自定义" aria-label="自定义开空敞口（TAO）" autocomplete="off" required />
+          </div>
+        </div>
         <div class="quick-options">
           <label><input type="checkbox" id="open-shield" autocomplete="off" checked /> MevShield 加密开空</label>
           <label><input type="checkbox" id="quick-shrink" autocomplete="off" /> 额度不足自动缩单</label>
@@ -353,7 +360,7 @@
         </div>
         <button type="submit" class="ghost">刷新报价</button>
         <button type="button" id="quick-stop" class="ghost" hidden>停止等待</button>
-        <p id="quick-info" class="hint" role="status">输入编号自动报价，回车刷新。10 TAO 是敞口，另需抵押；可关加密以加快确认，平仓仍强制加密。</p>
+        <p id="quick-info" class="hint" role="status">输入编号自动报价，回车刷新。目标金额是敞口，另需抵押；可关加密以加快确认，平仓仍强制加密。</p>
         <button type="button" id="quick-confirm" hidden>确认开空</button>
       </form>
     </section>
@@ -396,6 +403,6 @@
     <p id="message" class="message" role="status"></p>
   </div>
   <div id="copy-notice" role="status" aria-live="polite" hidden></div>
-  <script src="/static/app.js?v=54"></script>
+  <script src="/static/app.js?v=55"></script>
 </body>
 </html>

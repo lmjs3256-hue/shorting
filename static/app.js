@@ -1705,6 +1705,18 @@ function syncOpenShield() {
   } catch { /* 默认加密 */ }
 }
 
+function syncQuickExposureButtons() {
+  const input = $("quick-exposure");
+  if (!input) return;
+  const raw = input.value.trim();
+  const num = /^\d{1,11}(?:\.\d{1,9})?$/.test(raw) ? Number(raw) : NaN;
+  orderDoc.querySelectorAll("#quick-exposure-row [data-exposure]").forEach((button) => {
+    const active = num === Number(button.dataset.exposure);
+    button.classList.toggle("is-on", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+}
+
 function quickInfo(text, kind = "") {
   $("quick-info").className = `hint ${kind}`;
   $("quick-info").textContent = text;
@@ -1823,9 +1835,18 @@ function requestQuickQuote(delay, attempt = 0) {
 $("quick-form").addEventListener("input", (event) => {
   if (event.target.id === "open-shield") {
     try { localStorage.setItem("lend.openShielded", openShielded() ? "1" : "0"); } catch { /* 忽略 */ }
+  } else if (event.target.id === "quick-exposure") {
+    syncQuickExposureButtons();
   }
   highlightSubnet();
   requestQuickQuote(300);
+});
+$("quick-exposure-row").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-exposure]");
+  if (!button || state.busy) return;
+  $("quick-exposure").value = button.dataset.exposure;
+  syncQuickExposureButtons();
+  requestQuickQuote($("quick-netuid").value.trim() ? 0 : 1);
 });
 $("quick-stop").addEventListener("click", () => resetQuick("已停止等待，未下单。"));
 $("quick-form").addEventListener("submit", (event) => {
@@ -2257,6 +2278,7 @@ async function boot() {
 
 initFilters();
 syncOpenShield();
+syncQuickExposureButtons();
 try {
   if (localStorage.getItem("lend.panelHidden") === "1") {
     $("order-panel").classList.add("is-hidden");

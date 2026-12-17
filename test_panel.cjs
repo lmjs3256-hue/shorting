@@ -317,6 +317,37 @@ test("开空可关加密，平仓报价仍强制加密", async (t) => {
   assert.deepEqual(calls.at(-1).body, { side: "short", action: "close", netuid: 28, shielded: true });
 });
 
+test("开空敞口快捷按钮与手动输入联动，不自动下单", async (t) => {
+  const { $, click, input, calls, window } = await setup(t);
+  const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+  assert.equal($("#quick-exposure").value, "10");
+  assert.equal($("#quick-exposure-row [data-exposure='10']").classList.contains("is-on"), true);
+  // 未填子网点快捷金额，不报红错也不发报价请求
+  await click("#quick-exposure-row [data-exposure='20']");
+  assert.equal($("#quick-exposure").value, "20");
+  assert.equal($("#quick-exposure-row [data-exposure='20']").classList.contains("is-on"), true);
+  assert.equal($("#quick-exposure-row [data-exposure='10']").classList.contains("is-on"), false);
+  assert.equal($("#quick-info").classList.contains("bad"), false);
+  assert.equal(calls.filter((c) => c.path === "/api/quick-short/preview").length, 0);
+  // 填入子网后点 30T 立即刷新报价
+  input("#quick-netuid", "28");
+  await click("#quick-exposure-row [data-exposure='30']");
+  await wait(20);
+  assert.equal(calls.filter((c) => c.path === "/api/quick-short/preview").at(-1).body.exposure_tao, "30");
+  assert.equal($("#quick-exposure-row [data-exposure='30']").getAttribute("aria-pressed"), "true");
+  // 手动输入自定义金额 15，取消所有快捷选中
+  input("#quick-exposure", "15");
+  for (const v of ["10", "20", "30", "50"]) {
+    assert.equal($(`#quick-exposure-row [data-exposure='${v}']`).classList.contains("is-on"), false);
+  }
+  await wait(350);
+  assert.equal(calls.filter((c) => c.path === "/api/quick-short/preview").at(-1).body.exposure_tao, "15");
+  // 手动输入 50，重新点亮 50T
+  input("#quick-exposure", "50");
+  assert.equal($("#quick-exposure-row [data-exposure='50']").classList.contains("is-on"), true);
+  assert(!calls.some(({ path }) => path.endsWith("/submit")));
+});
+
 test("六页方向、子网、地址联合筛选；保留开仓方向，筛选不会交易", async (t) => {
   const { $, click, input, calls } = await setup(t);
   for (const [page, selector] of Object.entries({ trade: "#positions", mine: "#mine-open", opens: "#opens",
