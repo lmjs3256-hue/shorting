@@ -53,14 +53,14 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
-APP_VERSION = "v57"
+APP_VERSION = "v58"
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
 WALLET_NAME = DEFAULT_WALLET
 QUICK_QUOTE_SECONDS = 15
 MAIN_ENDPOINTS = ("finney", "wss://lite.chain.opentensor.ai:443", "wss://lite.sub.latent.to:443")
-UNLOCK_MINUTES = (0, 5, 15, 60, 480)
+UNLOCK_MINUTES = (0, 5, 15, 60, 480, 1440)
 
 
 class WalletLocked(BittensorError):

@@ -199,7 +199,7 @@ function duration(seconds) {
   const total = Math.max(0, Number(seconds) || 0);
   const days = Math.floor(total / 86400);
   const hours = Math.floor((total % 86400) / 3600);
-  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days * 24} 小时`;
   const minutes = Math.floor((total % 3600) / 60);
   return `${hours} 小时 ${minutes} 分`;
 }
@@ -271,7 +271,7 @@ const signing = (() => {
     note.className = "hint";
     if (lease) {
       const seconds = Math.ceil((lease.until - Date.now()) / 1000);
-      note.textContent = `${lease.once ? "仅下一笔" : "已解锁"} · ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒后锁定`;
+      note.textContent = `${lease.once ? "仅下一笔" : "已解锁"} · ${duration(seconds)}后锁定`;
       note.classList.add("unlocked");
     } else if (encrypted) {
       note.textContent = "已锁定 · 可查仓、看报价。交易前请解锁。";
