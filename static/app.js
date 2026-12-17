@@ -1104,6 +1104,11 @@ function renderWalletSelect(wallets) {
 function renderStatus() {
   const status = state.status;
   if (!status) return;
+  const version = document.getElementById("app-version");
+  if (version && status.app_version) {
+    version.textContent = status.app_version;
+    version.title = `当前运行中的程序版本 ${status.app_version}`;
+  }
   $("dock-network").textContent = status.network === "finney" ? "主网 · 实盘" : "测试网";
   $("dock-wallet").hidden = !status.address;
   $("dock-wallet").dataset.copy = status.address || "";

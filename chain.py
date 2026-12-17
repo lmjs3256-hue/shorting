@@ -53,6 +53,7 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
+APP_VERSION = "v49"
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
@@ -980,6 +981,7 @@ class LendingChain:
         if self.network != network or self.wallet is not wallet:
             raise BittensorError("网络或钱包已切换，请重新刷新。")
         return {
+            "app_version": APP_VERSION,
             "network": network,
             "rpc_warning": warning,
             "backup_reads": reader.backup is not None,
