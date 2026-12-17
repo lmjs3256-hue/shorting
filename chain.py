@@ -53,7 +53,7 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
-APP_VERSION = "v52"
+APP_VERSION = "v53"
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。

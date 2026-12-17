@@ -81,7 +81,7 @@ async function setup(t, encrypted = true) {
     calls.push({ path, body });
     const replies = {
       "/api/network": { ...status, wallet_encrypted: encrypted }, "/api/status": status,
-      "/api/positions": { shorts: [row], borrows: [], longs: [long], samples: [] },
+      "/api/positions": { ...status, shorts: [row], borrows: [], longs: [long], samples: [] },
       "/api/history": { network: status.network, rows: mixed.map(r => ({ ...r, ts: "today", detail: {}, action: "open" })) },
       "/api/open-shorts": { ...status, rows: mixed },
       "/api/closes": { ...status, rows: mixed },
@@ -280,6 +280,13 @@ test("开仓/平仓切换；列表平仓带入面板且不跳页", async (t) => 
   assert.equal($("#standard-card").hidden, false);
   assert.equal($("#quote-btn").textContent, "平仓报价");
   assert($("#order-panel").classList.contains("is-closing"));
+  assert.equal($("#close-targets").hidden, false);
+  assert.equal($("#close-target-list [data-netuid='28']").textContent, "SN28");
+  assert.equal($("#netuid").value, "28");
+  await click("#close-target-list [data-netuid='28']");
+  assert.equal(calls.at(-1).path, "/api/preview");
+  assert.deepEqual(calls.at(-1).body, { side: "short", action: "close", netuid: 28 });
+  assert($("#confirm-btn"));
   await click("#mine-open [data-close]");
   assert.equal($(`[data-page=mine]`).hidden, false);
   assert.equal(calls.at(-1).path, "/api/preview");
@@ -288,6 +295,7 @@ test("开仓/平仓切换；列表平仓带入面板且不跳页", async (t) => 
   await click("#dock-actions [data-action=open]");
   assert.equal($("#confirm-btn"), null);
   assert.equal($("#dock-title").textContent, "快速开仓");
+  assert.equal($("#close-targets").hidden, true);
   assert(!$("#order-panel").classList.contains("is-closing"));
   assert(!calls.some(({ path }) => path.endsWith("/submit")));
 });

@@ -477,6 +477,10 @@ async function loadRecords(page, manual = false) {
       if (!matchesWallet(data)) throw new Error("钱包已变更，请重新选择。");
       mine.data = data;
       renderMine();
+      if (state.action === "close") {
+        preferCloseNetuid();
+        renderCloseTargets();
+      }
     } else if (page === "opens") {
       state.opens = data.rows;
       renderOpens();
@@ -1004,6 +1008,11 @@ function openOrderWindow() {
 }
 
 async function onOrderDocumentClick(event) {
+  const closeTarget = event.target.closest("[data-close-target]");
+  if (closeTarget) {
+    quoteClose(closeTarget.dataset.closeTarget, Number(closeTarget.dataset.netuid));
+    return;
+  }
   const copy = event.target.closest("[data-copy]");
   if (copy) {
     const address = copy.dataset.copy;
@@ -1042,6 +1051,78 @@ function highlightSubnet() {
   });
 }
 
+let closeTargetsLoad = 0;
+
+function walletPositions(side = state.side) {
+  // /api/positions 始终是当前钱包；/api/my-shorts 带 wallet/address，优先用后者。
+  let bag = null;
+  if (mine.data && matchesWallet(mine.data)) bag = mine.data;
+  else if (state.positions && state.positions.network === state.network
+    && state.positions.network === state.status?.network) bag = state.positions;
+  if (!bag) return null;
+  const key = side === "short" ? "shorts" : side === "long" ? "longs" : "borrows";
+  return [...(bag[key] || [])]
+    .map((row) => ({ ...row, side: row.side || side, netuid: Number(row.netuid) }))
+    .filter((row) => Number.isInteger(row.netuid) && row.netuid > 0)
+    .sort((a, b) => a.netuid - b.netuid || Number(b.opened_at || 0) - Number(a.opened_at || 0));
+}
+
+function preferCloseNetuid(rows = walletPositions()) {
+  if (state.action !== "close" || !rows?.length) return;
+  const current = Number($("netuid").value);
+  if (rows.some((row) => row.netuid === current)) return;
+  $("netuid").value = rows[0].netuid;
+  $("quick-netuid").value = String(rows[0].netuid);
+}
+
+function renderCloseTargets() {
+  const box = $("close-targets");
+  const list = $("close-target-list");
+  const label = $("close-targets-label");
+  if (!box || !list) return;
+  const closing = state.action === "close";
+  box.hidden = !closing;
+  if (!closing) {
+    list.replaceChildren();
+    return;
+  }
+  const name = sideNames[state.side] || state.side;
+  label.textContent = state.side === "short" ? "当前空单" : `当前${name}仓`;
+  const rows = walletPositions();
+  if (rows == null) {
+    list.innerHTML = `<span class="hint">正在读取当前地址的${name}仓…</span>`;
+    return;
+  }
+  if (!rows.length) {
+    list.innerHTML = `<span class="hint">当前地址没有未平${name}仓。</span>`;
+    return;
+  }
+  const selected = Number($("netuid").value);
+  list.innerHTML = rows.map((row) => {
+    const on = row.netuid === selected ? " is-on" : "";
+    return `<button type="button" class="close-target${on}" data-close-target="${row.side}" data-netuid="${row.netuid}" title="点击报价平仓 SN${row.netuid}">SN${row.netuid}</button>`;
+  }).join("");
+}
+
+async function ensureCloseTargets() {
+  if (state.action !== "close" || state.busy) return;
+  preferCloseNetuid();
+  renderCloseTargets();
+  if (walletPositions()) return;
+  const ticket = ++closeTargetsLoad;
+  try {
+    const data = await api("/api/my-shorts", { cache: "no-store", timeoutMs: 23000 });
+    if (ticket !== closeTargetsLoad || state.action !== "close") return;
+    if (!matchesWallet(data)) return;
+    mine.data = data;
+    if (state.page === "mine") renderMine();
+    preferCloseNetuid();
+    renderCloseTargets();
+  } catch {
+    if (ticket === closeTargetsLoad) renderCloseTargets();
+  }
+}
+
 function renderOrderMode() {
   const closing = state.action === "close";
   const short = state.side === "short";
@@ -1062,7 +1143,7 @@ function renderOrderMode() {
   $("amount-name").textContent = short ? "卖出 α" : state.side === "long" ? "做多金额 (TAO)" : "借入金额 (TAO)";
   $("exposure-label").classList.toggle("is-hidden", !short || closing);
   $("amount-hint").textContent = closing
-    ? "平仓只按子网和方向整笔关闭，强制 MevShield 加密。点列表平仓可带入。"
+    ? "平仓只按子网和方向整笔关闭，强制 MevShield 加密。点下方当前仓位编号可直接报价。"
     : short
       ? "敞口按这个子网的当前价格估算。提交时按左边的 alpha 数量卖出。"
       : state.side === "long" ? "填借入的 TAO。仅能抵押同一热键的本子网 α。借款买入的 α 一并锁定，利息会卖出 α 支付，价格下跌会放大损失。"
@@ -1072,6 +1153,8 @@ function renderOrderMode() {
     : short ? "看报价" : state.side === "long" ? "做多报价" : "借贷报价";
   $("market-btn").hidden = closing;
   if (!closing && short) syncExposureFromAlpha();
+  if (closing) renderCloseTargets();
+  else if ($("close-targets")) $("close-targets").hidden = true;
   highlightSubnet();
 }
 
@@ -1084,6 +1167,7 @@ function setAction(action) {
   say("");
   showOrderPanel();
   renderOrderMode();
+  if (action === "close") ensureCloseTargets();
   if (action === "open" && !$("standard-card").hidden && $("netuid").value) {
     loadMarket().catch((error) => say(error.message, "bad"));
   }
@@ -1105,6 +1189,7 @@ function setSide(side) {
   say("");
   showOrderPanel();
   renderOrderMode();
+  if (state.action === "close") ensureCloseTargets();
   if (state.action === "open" && !$("standard-card").hidden && $("netuid").value) {
     loadMarket().catch((error) => say(error.message, "bad"));
   }
@@ -1138,6 +1223,7 @@ function quoteClose(side, netuid) {
   clearMarket();
   say("");
   renderOrderMode();
+  renderCloseTargets();
   previewTrade().catch((error) => say(error.message, "bad"));
 }
 
@@ -1203,6 +1289,7 @@ function renderStatus() {
   if (quick.quote && !matchesWallet(quick.quote)) resetQuick("网络或钱包已变更，请刷新报价。");
   if (mine.data && !matchesWallet(mine.data)) clearMine();
   if (longMarket && !matchesWallet(longMarket)) clearMarket();
+  if (state.action === "close") ensureCloseTargets();
   const pill = (on, name) => `<span class="pill ${on == null ? "" : on ? "on" : "off"}">${name} ${on == null ? "待更新" : on ? "可开" : "已关"}</span>`;
   $("switches").innerHTML = [
     pill(status.shorting_enabled, "做空"),
@@ -1542,6 +1629,10 @@ async function refresh({ initialStatus = null, manual = false } = {}) {
     state.positions = positions;
     renderStatus();
     renderPositions();
+    if (state.action === "close") {
+      preferCloseNetuid();
+      renderCloseTargets();
+    }
     rpcNote(status.backup_reads ? "后台查询使用备用节点" : "");
   } catch (error) {
     if (ticket === refreshGen) rpcNote(backgroundError(error));
@@ -1883,6 +1974,11 @@ document.querySelector("table.subnets").addEventListener("click", (event) => {
   renderMarkets();
 });
 document.body.addEventListener("click", async (event) => {
+  const closeTarget = event.target.closest("[data-close-target]");
+  if (closeTarget) {
+    quoteClose(closeTarget.dataset.closeTarget, Number(closeTarget.dataset.netuid));
+    return;
+  }
   const subnet = event.target.closest("[data-pick-netuid], #markets tr[data-netuid]");
   if (subnet) return pickSubnet(subnet.dataset.pickNetuid ?? subnet.dataset.netuid);
   const copy = event.target.closest("[data-copy]");

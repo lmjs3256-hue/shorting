@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>借贷</title>
-  <link rel="stylesheet" href="/static/app.css?v=52" />
+  <link rel="stylesheet" href="/static/app.css?v=53" />
 </head>
 <body>
   <aside class="sidebar">
@@ -16,7 +16,7 @@
     <p class="eyebrow" id="wallet-label">开仓地址</p>
     <div class="brand-row">
       <strong class="brand">借贷</strong>
-      <span class="app-version" id="app-version" title="当前运行中的程序版本">v52</span>
+      <span class="app-version" id="app-version" title="当前运行中的程序版本">v53</span>
     </div>
     <button type="button" id="panel-show" class="ghost wallet-btn">交易窗口</button>
     <label class="wallet-field">当前钱包
@@ -378,6 +378,10 @@
         </div>
       </form>
       <p class="hint" id="amount-hint">敞口按当前价格估算。上链按 alpha 数量，平仓只能整笔。</p>
+      <div id="close-targets" class="close-targets" hidden>
+        <span class="close-targets-label" id="close-targets-label">当前空单</span>
+        <div id="close-target-list" class="close-target-list" role="group" aria-label="当前地址未平仓子网"></div>
+      </div>
       <div id="long-tools" hidden>
         <label class="filter-field">抵押热键 · 单笔可用
           <select id="long-hotkey"></select>
@@ -391,6 +395,6 @@
     <p id="message" class="message" role="status"></p>
   </div>
   <div id="copy-notice" role="status" aria-live="polite" hidden></div>
-  <script src="/static/app.js?v=52"></script>
+  <script src="/static/app.js?v=53"></script>
 </body>
 </html>

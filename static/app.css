@@ -221,6 +221,37 @@ body.order-popout #order-panel.order-float {
 #order-panel.is-closing #exposure-label,
 #order-panel.is-closing #long-tools,
 #order-panel.is-closing #market-btn { display: none !important; }
+.close-targets {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.close-targets[hidden] { display: none !important; }
+.close-targets-label { color: var(--muted); font-size: 0.78rem; }
+.close-target-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.close-target-list .hint { margin: 0; font-size: 0.8rem; }
+button.close-target {
+  background: #141210;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 0.86rem;
+  font-variant-numeric: tabular-nums;
+}
+button.close-target:hover, button.close-target:focus-visible {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+button.close-target.is-on {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: var(--amber-bg);
+}
 .top { display: flex; justify-content: space-between; gap: 16px; align-items: end; margin-bottom: 14px; flex-wrap: wrap; }
 .eyebrow { margin: 0; color: var(--amber); letter-spacing: 0.04em; font-size: 0.8rem; }
 h1 { margin: 0; font-size: 1.6rem; font-weight: 650; }
