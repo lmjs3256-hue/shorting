@@ -53,7 +53,7 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
-APP_VERSION = "v49"
+APP_VERSION = "v50"
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
@@ -509,6 +509,9 @@ def _shortfall(netuid, key, available, required):
 def explain(exc: Exception) -> str:
     if throttle_delay(exc) is not None:
         return "节点繁忙，查询暂时受限，请稍后重试。"
+    if isinstance(exc, KeyError) and exc.args and str(exc.args[0]) == "overdue":
+        return (f"持仓查询失败：当前后端缺少 {APP_VERSION} 的兼容补丁（链上已无 overdue 字段）。"
+                "请确认运行的是 GitHub main 最新代码，并用本目录 start.bat 重启 8771。")
     name = getattr(exc, "name", None)
     hint = ERROR_HINT.get(name or "", "")
     text = str(exc).strip() or exc.__class__.__name__

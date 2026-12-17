@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-rem 先杀掉占用 8771 的旧进程再起新的，避免桌面图标还打开旧代码。
-echo 正在结束占用 8771 的旧进程 ...
+rem ASCII-only: UTF-8 Chinese breaks under GBK cmd on some PCs.
+echo Stopping old process on port 8771 ...
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":8771" ^| findstr "LISTENING"') do (
   taskkill /F /PID %%P >nul 2>&1
 )
@@ -18,11 +18,20 @@ timeout /t 1 /nobreak >nul
 goto wait_free
 
 :still_busy
-echo 端口 8771 仍被占用，请手动关掉后再试。
+echo Port 8771 is still busy. Close it manually, then retry.
 pause
 exit /b 1
 
 :start
-echo 做空借贷控制台  http://127.0.0.1:8771
+set "PY=D:\lend-venv\Scripts\python.exe"
+if not exist "%PY%" (
+  echo Missing %PY%
+  echo Install the lend venv first, or edit PY in start.bat.
+  pause
+  exit /b 1
+)
+
+echo Lend console  http://127.0.0.1:8771
+echo After start, left sidebar should show app version from /api/status.
 start "" /b powershell -NoProfile -Command "Start-Sleep 2; Start-Process http://127.0.0.1:8771"
-D:\lend-venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8771
+"%PY%" -m uvicorn server:app --host 127.0.0.1 --port 8771
