@@ -257,7 +257,7 @@ test("做多与借贷独立金额，换方向、修改输入和切页均撤销�
   assert.equal($("#confirm-btn"), null);
   input("#amount", "21");
   await click("#quote-btn");
-  assert.deepEqual(calls.at(-1).body, { side: "borrow", action: "open", netuid: 28, amount: "21" });
+  assert.deepEqual(calls.at(-1).body, { side: "borrow", action: "open", netuid: 28, amount: "21", shielded: true });
   input("#amount", "22");
   assert.equal($("#confirm-btn"), null);
   await click("#dock-sides [data-side=long]");
@@ -285,12 +285,12 @@ test("开仓/平仓切换；列表平仓带入面板且不跳页", async (t) => 
   assert.equal($("#netuid").value, "28");
   await click("#close-target-list [data-netuid='28']");
   assert.equal(calls.at(-1).path, "/api/preview");
-  assert.deepEqual(calls.at(-1).body, { side: "short", action: "close", netuid: 28 });
+  assert.deepEqual(calls.at(-1).body, { side: "short", action: "close", netuid: 28, shielded: true });
   assert($("#confirm-btn"));
   await click("#mine-open [data-close]");
   assert.equal($(`[data-page=mine]`).hidden, false);
   assert.equal(calls.at(-1).path, "/api/preview");
-  assert.deepEqual(calls.at(-1).body, { side: "long", action: "close", netuid: 28 });
+  assert.deepEqual(calls.at(-1).body, { side: "long", action: "close", netuid: 28, shielded: true });
   assert($("#confirm-btn"));
   await click("#dock-actions [data-action=open]");
   assert.equal($("#confirm-btn"), null);
@@ -298,6 +298,23 @@ test("开仓/平仓切换；列表平仓带入面板且不跳页", async (t) => 
   assert.equal($("#close-targets").hidden, true);
   assert(!$("#order-panel").classList.contains("is-closing"));
   assert(!calls.some(({ path }) => path.endsWith("/submit")));
+});
+
+test("开空可关加密，平仓报价仍强制加密", async (t) => {
+  const { $, click, input, calls, window } = await setup(t);
+  const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+  assert.equal($("#open-shield").checked, true);
+  input("#quick-netuid", "28");
+  await wait(350);
+  assert.equal(calls.filter((c) => c.path === "/api/quick-short/preview").at(-1).body.shielded, true);
+  $("#open-shield").checked = false;
+  $("#open-shield").dispatchEvent(new window.Event("input", { bubbles: true }));
+  await wait(350);
+  assert.equal(calls.filter((c) => c.path === "/api/quick-short/preview").at(-1).body.shielded, false);
+  assert.equal(window.localStorage.getItem("lend.openShielded"), "0");
+  await click("#dock-actions [data-action=close]");
+  await click("#close-target-list [data-netuid='28']");
+  assert.deepEqual(calls.at(-1).body, { side: "short", action: "close", netuid: 28, shielded: true });
 });
 
 test("六页方向、子网、地址联合筛选；保留开仓方向，筛选不会交易", async (t) => {

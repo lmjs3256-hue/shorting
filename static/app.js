@@ -1454,6 +1454,7 @@ function renderQuote(plan) {
     wallet: plan.wallet,
     address: plan.address,
     hotkey: plan.hotkey,
+    shielded: plan.shielded !== false,
     max_collateral_alpha: plan.hotkey ? plan.preview?.collateral_alpha : undefined,
   });
 }
@@ -1651,6 +1652,7 @@ async function previewTrade() {
     side: state.side,
     action: closing ? "close" : "open",
     netuid: Number($("netuid").value),
+    shielded: closing ? true : (state.side === "short" ? openShielded() : true),
   };
   if (!Number.isInteger(order.netuid) || order.netuid < 1 || order.netuid > 65535) return say("请填写有效的子网编号。", "bad");
   if (!closing) {
@@ -1689,6 +1691,20 @@ async function previewTrade() {
 
 const quick = { generation: 0, timer: null, quote: null, pending: Promise.resolve() };
 
+function openShielded() {
+  const box = $("open-shield");
+  return !box || box.checked;
+}
+
+function syncOpenShield() {
+  const box = $("open-shield");
+  if (!box) return;
+  try {
+    const saved = localStorage.getItem("lend.openShielded");
+    if (saved === "0" || saved === "1") box.checked = saved === "1";
+  } catch { /* 默认加密 */ }
+}
+
 function quickInfo(text, kind = "") {
   $("quick-info").className = `hint ${kind}`;
   $("quick-info").textContent = text;
@@ -1703,7 +1719,9 @@ function renderQuickQuote(quote, exposure) {
     ["另锁抵押", `${quote.collateral_tao} TAO`],
   ];
   if (quote.fee_tao != null) lines.push(["手续费", `${quote.fee_tao} TAO`]);
-  const shield = `MevShield 加密 · 容差 5% · ${quote.valid_seconds} 秒内有效`;
+  const shield = quote.shielded === false
+    ? `明文开空 · 容差 5% · ${quote.valid_seconds} 秒内有效`
+    : `MevShield 加密 · 容差 5% · ${quote.valid_seconds} 秒内有效`;
   quickInfo(adjusted);
   for (const [name, value] of [...lines, [shield]]) {
     const line = orderDoc.createElement("span");
@@ -1743,7 +1761,12 @@ function requestQuickQuote(delay, attempt = 0) {
   const exposure = $("quick-exposure").value.trim();
   const shrink = $("quick-shrink").checked;
   const retry = $("quick-retry").checked;
-  if (!raw && delay) return quickInfo("输入子网编号后自动报价，确认后才会加密上链。");
+  const shielded = openShielded();
+  if (!raw && delay) {
+    return quickInfo(shielded
+      ? "输入子网编号后自动报价，确认后才会加密上链。"
+      : "输入子网编号后自动报价，当前为明文开空，确认后上链。");
+  }
   if (!/^\d+$/.test(raw) || netuid < 1 || netuid > 65535) {
     return quickInfo("请输入 1–65535 的子网编号。", "bad");
   }
@@ -1760,7 +1783,8 @@ function requestQuickQuote(delay, attempt = 0) {
       if (generation !== quick.generation || state.busy) return;
       const quote = await api("/api/quick-short/preview", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ netuid, exposure_tao: exposure, auto_shrink: shrink }), timeoutMs: 15000,
+        body: JSON.stringify({ netuid, exposure_tao: exposure, auto_shrink: shrink, shielded }),
+        timeoutMs: 15000,
       });
       if (generation !== quick.generation || state.busy) return;
       if (!matchesWallet(quote) || quote.netuid !== netuid) {
@@ -1783,7 +1807,8 @@ function requestQuickQuote(delay, attempt = 0) {
       if (quote.status !== "ready" || !quote.token) return resetQuick("报价不完整，未下单。");
       quick.quote = quote;
       renderQuickQuote(quote, exposure);
-      $("quick-confirm").textContent = `确认开空 SN${netuid} · ${quote.exposure_tao} TAO`;
+      const mode = quote.shielded === false ? "明文" : "加密";
+      $("quick-confirm").textContent = `确认${mode}开空 SN${netuid} · ${quote.exposure_tao} TAO`;
       $("quick-confirm").hidden = false;
       quick.timer = setTimeout(() => resetQuick("报价已过期，按回车刷新。"), quote.valid_seconds * 1000);
     }).catch((error) => {
@@ -1795,7 +1820,10 @@ function requestQuickQuote(delay, attempt = 0) {
   }, delay);
 }
 
-$("quick-form").addEventListener("input", () => {
+$("quick-form").addEventListener("input", (event) => {
+  if (event.target.id === "open-shield") {
+    try { localStorage.setItem("lend.openShielded", openShielded() ? "1" : "0"); } catch { /* 忽略 */ }
+  }
   highlightSubnet();
   requestQuickQuote(300);
 });
@@ -1830,9 +1858,13 @@ async function submit(body, { quickOrder, closeOrder } = {}) {
   controls.forEach((control) => { control.disabled = true; });
   const started = Date.now();
   const prefix = closeOrder ? `SN${closeOrder.netuid} 平仓 · ` : quickOrder ? `SN${quickOrder.netuid} 开空 · ` : "";
-  notify(`${prefix}正在加密提交，请勿重复下单。`);
+  const shielded = closeOrder ? true : quickOrder ? quickOrder.shielded !== false : body.shielded !== false;
+  notify(`${prefix}${shielded ? "正在加密提交" : "正在明文提交"}，请勿重复下单。`);
   const timer = setInterval(() => {
-    notify(`${prefix}正在等区块，已过 ${Math.floor((Date.now() - started) / 1000)} 秒。加密单要等出块人解密后才执行，通常半分钟左右。`);
+    const wait = shielded
+      ? "加密单要等出块人解密后才执行，通常半分钟左右。"
+      : "明文单一般更快确认，仍以链上执行为准。";
+    notify(`${prefix}正在等区块，已过 ${Math.floor((Date.now() - started) / 1000)} 秒。${wait}`);
   }, 500);
   try {
     const path = closeOrder ? "/api/my-shorts/submit" : quickOrder ? "/api/quick-short/submit" : "/api/submit";
@@ -2224,6 +2256,7 @@ async function boot() {
 }
 
 initFilters();
+syncOpenShield();
 try {
   if (localStorage.getItem("lend.panelHidden") === "1") {
     $("order-panel").classList.add("is-hidden");

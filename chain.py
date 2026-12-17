@@ -53,7 +53,7 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
-APP_VERSION = "v53"
+APP_VERSION = "v54"
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
@@ -106,6 +106,7 @@ class QuickShortQuote:
     netuid: int
     amount: str
     preview: dict
+    shielded: bool = True
 
 
 @dataclass(frozen=True)
@@ -1537,15 +1538,24 @@ class LendingChain:
                 rows.append(row)
         return rows, opens
 
-    async def _plan(self, side, action, netuid, amount, tolerance, hotkey):
+    @staticmethod
+    def _open_shielded(side: str, action: str, shielded: bool) -> bool:
+        # 仅开空可选明文；平仓及做多/借贷开仓仍强制 MevShield。
+        if action == "close" or side != "short":
+            return True
+        return bool(shielded)
+
+    async def _plan(self, side, action, netuid, amount, tolerance, hotkey, shielded=True):
         network, wallet, address = self.network, self.wallet, self.address
         buying = side == "long" and action == "open"
         if buying and not hotkey:
             raise BittensorError("请先刷新价格并选择抵押热键。")
+        shielded = self._open_shielded(side, action, shielded)
         intent = _intent(side, action, netuid, amount, hotkey if buying else self.hotkey, tolerance)
-        plan = await self.write.plan(intent, wallet, shielded=True)
+        plan = await self.write.plan(intent, wallet, shielded=shielded)
         body = plan.to_dict()
         body["ok"] = plan.ok
+        body["shielded"] = shielded
         if buying:
             body["hotkey"] = hotkey
             if plan.ok:
@@ -1561,12 +1571,12 @@ class LendingChain:
         return intent, body
 
     async def preview(self, side: str, action: str, netuid: int, amount: str | None, tolerance: float,
-                      hotkey: str | None = None) -> dict:
+                      hotkey: str | None = None, shielded: bool = True) -> dict:
         if self.write_lock.locked():
             raise BittensorError("上一笔还在上链，等它完成再报价。")
-        # 开仓、平仓都走 MevShield；平仓按要求强制加密，不能改成明文。
+        shielded = self._open_shielded(side, action, shielded)
         async with self.write_lock:
-            _, body = await self._plan(side, action, netuid, amount, tolerance, hotkey)
+            _, body = await self._plan(side, action, netuid, amount, tolerance, hotkey, shielded)
         body["network"] = self.network
         body["amount"] = amount
         body["labels"] = {key: PREVIEW_LABEL.get(key, key) for key in (body.get("preview") or {})}
@@ -1574,7 +1584,7 @@ class LendingChain:
         body["action"] = action
         body["netuid"] = netuid
         body["side_label"] = SIDE_LABEL[side]
-        body["shielded"] = True
+        body["shielded"] = shielded
         body["wallet"] = self.wallet_name
         body["address"] = self.address
         body["reasons"] = explain_plan(body)
@@ -1629,13 +1639,19 @@ class LendingChain:
             intent = CloseShort(netuid=q.netuid, rate_tolerance=0.05)
             return await self._execute("short", "close", q.netuid, intent, q.preview, authorization)
 
-    async def quick_short_preview(self, netuid: int, exposure: Decimal, auto_shrink: bool = False) -> dict:
-        """只读预报价。敞口按现价折算，额度按实际卖出所得判断。"""
+    async def quick_short_preview(
+        self, netuid: int, exposure: Decimal, auto_shrink: bool = False, shielded: bool = True,
+    ) -> dict:
+        """只读预报价。敞口按现价折算，额度按实际卖出所得判断。开空可选明文，默认加密。"""
         if self.write_lock.locked():
             raise BittensorError("上一笔还在处理，请稍后刷新报价。")
+        shielded = bool(shielded)
         network, wallet, client = self.network, self.wallet, self.write
         self._quick_quote = None
-        context = {"network": network, "wallet": self.wallet_name, "address": self.address, "netuid": netuid}
+        context = {
+            "network": network, "wallet": self.wallet_name, "address": self.address,
+            "netuid": netuid, "shielded": shielded,
+        }
         async with self.write_lock:
             market, params, position = await collect(
                 client.lending.lending_market(netuid),
@@ -1675,7 +1691,7 @@ class LendingChain:
             if self.network != network or self.wallet is not wallet:
                 raise BittensorError("网络或钱包已变更，请刷新报价。")
             try:
-                plan = await client.plan(intent, wallet, shielded=True)
+                plan = await client.plan(intent, wallet, shielded=shielded)
             except ChainError as exc:
                 if exc.name == "ShortInterestCapExceeded":
                     return insufficient
@@ -1694,7 +1710,7 @@ class LendingChain:
                 return insufficient
             quote = QuickShortQuote(
                 secrets.token_urlsafe(24), time.monotonic() + QUICK_QUOTE_SECONDS,
-                network, wallet, netuid, amount, body,
+                network, wallet, netuid, amount, body, shielded,
             )
             self._quick_quote = quote
             return {
@@ -1703,7 +1719,7 @@ class LendingChain:
                 "token": quote.token, "valid_seconds": QUICK_QUOTE_SECONDS,
                 "amount": amount, "room_tao": str(room),
                 "proceeds_tao": str(proceeds), "collateral_tao": str(collateral),
-                "fee_tao": body.get("fee_tao"),
+                "fee_tao": body.get("fee_tao"), "shielded": shielded,
             }
 
     async def submit_quick_short(self, token: str, authorization: str = "") -> dict:
@@ -1721,31 +1737,37 @@ class LendingChain:
                 netuid=quote.netuid, alpha=quote.amount, rate_tolerance=0.05,
                 collateral=quote.preview["preview"]["collateral_tao"],
             )
-            return await self._execute("short", "open", quote.netuid, intent, quote.preview, authorization)
+            return await self._execute(
+                "short", "open", quote.netuid, intent, quote.preview, authorization, quote.shielded,
+            )
 
     async def submit(self, side: str, action: str, netuid: int, amount: str | None,
                      tolerance: float, authorization: str = "", hotkey: str | None = None,
-                     max_collateral_alpha: str | None = None) -> dict:
+                     max_collateral_alpha: str | None = None, shielded: bool = True) -> dict:
         if self.write_lock.locked():
             raise BittensorError("上一笔还在上链。")
+        shielded = self._open_shielded(side, action, shielded)
         async with self.write_lock:
-            intent, preview = await self._plan(side, action, netuid, amount, tolerance, hotkey)
+            intent, preview = await self._plan(side, action, netuid, amount, tolerance, hotkey, shielded)
             if not preview["ok"]:
                 raise BittensorError(" ".join(explain_plan(preview)) or "报价没有通过，没有上链。")
             if side == "long" and action == "open":
                 if (not max_collateral_alpha or not re.fullmatch(r"\d+(?:\.\d{1,9})?", max_collateral_alpha)
                         or Decimal(preview["preview"]["collateral_alpha"]) > Decimal(max_collateral_alpha)):
                     raise BittensorError("所需抵押已超过确认值或报价不完整，请重新报价。")
-            return await self._execute(side, action, netuid, intent, preview, authorization)
+            return await self._execute(side, action, netuid, intent, preview, authorization, shielded)
 
-    async def _execute(self, side: str, action: str, netuid: int, intent, preview: dict, authorization: str) -> dict:
+    async def _execute(
+        self, side: str, action: str, netuid: int, intent, preview: dict, authorization: str, shielded: bool = True,
+    ) -> dict:
         """调用方持有 write_lock。按提交时的网络记账。"""
         network, address = self.network, self.address
         signer = self._ensure_signing(authorization)
         self._quick_quote = None
         self._close_quote = None
+        shielded = self._open_shielded(side, action, shielded)
         result = await self.write.execute(
-            intent, signer, shielded=True,
+            intent, signer, shielded=shielded,
             wait_for_inclusion=True, wait_for_finalization=False,
         )
         payload = result.to_dict()

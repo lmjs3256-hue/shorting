@@ -36,13 +36,14 @@ class QuickShortTests(unittest.IsolatedAsyncioTestCase):
         self.journal = ledger.start()
         self.addCleanup(ledger.stop)
 
-    async def quote(self, shrink=False):
-        return await self.chain.quick_short_preview(28, Decimal("10"), shrink)
+    async def quote(self, shrink=False, shielded=True):
+        return await self.chain.quick_short_preview(28, Decimal("10"), shrink, shielded)
 
     async def test_one_confirmed_encrypted_order(self):
         quote = await self.quote()
         self.assertEqual(Decimal(quote["amount"]), 500)
         self.assertFalse(quote["shrunk"])
+        self.assertTrue(quote["shielded"])
         self.client.execute.assert_not_awaited()
         self.chain._ensure_signing.assert_not_called()
         await self.chain.submit_quick_short(quote["token"], "page-auth")
@@ -56,6 +57,14 @@ class QuickShortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.args[0].alpha.rao, 500_000_000_000)
         self.assertEqual(call.args[0].collateral.rao, 32_500_000_000)
         self.journal.remember_open.assert_called_once_with("test", "short", 28, {**self.preview, "coldkey": "mock"})
+
+    async def test_plaintext_open_short_keeps_choice(self):
+        quote = await self.quote(shielded=False)
+        self.assertFalse(quote["shielded"])
+        self.client.plan.assert_awaited()
+        self.assertFalse(self.client.plan.await_args.kwargs["shielded"])
+        await self.chain.submit_quick_short(quote["token"], "page-auth")
+        self.assertFalse(self.client.execute.await_args.kwargs["shielded"])
 
     async def test_optional_shrink_and_minimum(self):
         self.market["short_room_tao"] = "3"

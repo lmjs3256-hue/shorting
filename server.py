@@ -89,6 +89,7 @@ class TradeBody(BaseModel):
     hotkey: str | None = Field(default=None, max_length=64)
     tolerance: float = Field(default=0.05, gt=0, le=0.5)
     confirm: bool = Field(default=False, strict=True)
+    shielded: bool = Field(default=True, strict=True)
 
 
 class SubmitBody(TradeBody):
@@ -102,6 +103,7 @@ class QuickShortBody(BaseModel):
     netuid: int = Field(ge=1, le=65535, strict=True)
     exposure_tao: Decimal = Field(default=Decimal("10"), gt=0, max_digits=20, decimal_places=9)
     auto_shrink: bool = Field(default=False, strict=True)
+    shielded: bool = Field(default=True, strict=True)
 
 
 class QuickConfirmBody(BaseModel):
@@ -331,7 +333,8 @@ async def submit_short_close(body: QuickConfirmBody, request: Request):
 async def quick_short_preview(body: QuickShortBody):
     try:
         return await asyncio.wait_for(
-            chain.quick_short_preview(body.netuid, body.exposure_tao, body.auto_shrink), timeout=12
+            chain.quick_short_preview(body.netuid, body.exposure_tao, body.auto_shrink, body.shielded),
+            timeout=12,
         )
     except asyncio.TimeoutError as exc:
         raise HTTPException(status_code=504, detail="抢额报价超时，未下单，请刷新报价。") from exc
@@ -352,7 +355,9 @@ async def quick_short_submit(body: QuickConfirmBody, request: Request):
 @app.post("/api/preview")
 async def preview(body: TradeBody):
     try:
-        return await chain.preview(body.side, body.action, body.netuid, body.amount, body.tolerance, body.hotkey)
+        return await chain.preview(
+            body.side, body.action, body.netuid, body.amount, body.tolerance, body.hotkey, body.shielded,
+        )
     except Exception as exc:
         raise _fail(exc) from exc
 
@@ -364,8 +369,10 @@ async def submit(body: SubmitBody, request: Request):
     if (body.wallet, body.address, body.network) != (chain.wallet_name, chain.address, chain.network):
         raise HTTPException(status_code=409, detail="钱包或网络已变化，请重新报价。")
     try:
-        return await chain.submit(body.side, body.action, body.netuid, body.amount, body.tolerance,
-                                  _authorization(request), body.hotkey, body.max_collateral_alpha)
+        return await chain.submit(
+            body.side, body.action, body.netuid, body.amount, body.tolerance,
+            _authorization(request), body.hotkey, body.max_collateral_alpha, body.shielded,
+        )
     except Exception as exc:
         raise _fail(exc, submitting=True) from exc
 

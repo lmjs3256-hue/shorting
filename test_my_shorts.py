@@ -93,6 +93,13 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(journal.history("test")[0]["action"], "close")
         self.assertEqual(journal.history("test")[0]["coldkey"], "alice")
 
+    async def test_close_forces_encryption(self):
+        self.assertTrue(LendingChain._open_shielded("short", "close", False))
+        self.assertTrue(LendingChain._open_shielded("long", "close", False))
+        self.assertFalse(LendingChain._open_shielded("short", "open", False))
+        self.assertTrue(LendingChain._open_shielded("short", "open", True))
+        self.assertTrue(LendingChain._open_shielded("long", "open", False))
+
     async def test_replaced_or_missing_position(self):
         for current in (None, {**self.row, "opened_at": 101}, {**self.row, "amount_alpha": "12"}):
             self.client.lending.short_position.return_value = self.row
