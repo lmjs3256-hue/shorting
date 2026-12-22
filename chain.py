@@ -53,7 +53,7 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
-APP_VERSION = "v58"
+APP_VERSION = "v59"
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
@@ -604,6 +604,7 @@ class LendingChain:
         self._markets: dict[str, dict] = {}
         self._markets_at: dict[str, float] = {}
         self._market_locks: dict[str, asyncio.Lock] = {}
+        self._open_tasks: dict[str, asyncio.Task] = {}
         self._index_task: asyncio.Task | None = None
         self._seeded: set[str] = set()
         self._index_lock = asyncio.Lock()
@@ -1225,6 +1226,62 @@ class LendingChain:
             journal.forget(self.network, side, netuid)
 
     async def _rooms(self, reader: BackgroundReads, netuids: set[int]) -> dict[int, dict]:
+        ordered = sorted(netuids)
+        if not ordered:
+            return {}
+        try:
+            return await self._rooms_batched(reader, ordered)
+        except RpcBusy:
+            raise
+        except Exception:
+            # 批量读取不可用时退回逐个子网查询，页面仍能拿到原来的额度。
+            return await self._rooms_one_by_one(reader, ordered)
+
+    async def _rooms_batched(self, reader: BackgroundReads, ordered: list[int]) -> dict[int, dict]:
+        from bittensor._transport.runtime_api import (
+            decode_runtime_api_result,
+            encode_runtime_api_params,
+        )
+        from bittensor.reads.lending import _spot_price
+
+        async def read_chunk(client: Client, chunk: list[int]) -> list:
+            conn = client._substrate.raw
+            block_hash = await conn.get_chain_head()
+            codec = await conn._runtimes.codec_at(block_hash)
+            requests = []
+            for netuid in chunk:
+                params_hex = encode_runtime_api_params(codec, "LendingRuntimeApi", "market", [netuid])
+                requests.append(("state_call", ["LendingRuntimeApi_market", "0x" + params_hex, block_hash]))
+            raws = await conn._session.request_batch(requests)
+            decoded = []
+            for raw in raws:
+                if not raw:
+                    decoded.append(None)
+                    continue
+                decoded.append(decode_runtime_api_result(
+                    codec, "LendingRuntimeApi", "market", bytes.fromhex(str(raw).removeprefix("0x")),
+                ))
+            return decoded
+
+        rooms: dict[int, dict] = {}
+        # 一次塞进全部子网时，节点会把这批请求拖到一分钟左右。每批 20 个可以在几秒内返回。
+        for start in range(0, len(ordered), 20):
+            chunk = ordered[start:start + 20]
+            markets = await reader.call(lambda c, chunk=chunk: read_chunk(c, chunk))
+            if len(markets) != len(chunk):
+                raise BittensorError("子网额度批量结果不完整。")
+            for netuid, market in zip(chunk, markets):
+                if not isinstance(market, dict):
+                    rooms[netuid] = {}
+                    continue
+                rooms[netuid] = {
+                    "short": plain(Balance.from_rao(int(market["cap_room"]))),
+                    "long": plain(Balance.from_rao(int(market["long_cap_room"]))),
+                    "spot": plain(_spot_price(market["spot_price"])),
+                }
+        return rooms
+
+    async def _rooms_one_by_one(self, reader: BackgroundReads, ordered: list[int]) -> dict[int, dict]:
         semaphore = asyncio.Semaphore(2)
 
         async def one(netuid: int):
@@ -1238,7 +1295,7 @@ class LendingChain:
                 "spot": plain(market["spot_price"]),
             }
 
-        pairs = await collect(*(one(netuid) for netuid in netuids))
+        pairs = await collect(*(one(netuid) for netuid in ordered))
         return {netuid: room for netuid, room in pairs}
 
     async def _fill_names(self, reader: BackgroundReads, netuids: set[int], network: str) -> None:
@@ -1289,6 +1346,25 @@ class LendingChain:
         }
 
     async def open_shorts(self, *, index_only=False) -> dict:
+        if index_only:
+            return await self._open_shorts(index_only=True)
+        # 页面超时后服务端可能还在查。重复刷新共用同一次查询，避免叠加占用节点。
+        network = self.network
+        task = self._open_tasks.get(network)
+        if task is None or task.done():
+            task = asyncio.create_task(self._open_shorts(index_only=False))
+            self._open_tasks[network] = task
+
+            def clear(done: asyncio.Task, network: str = network) -> None:
+                if self._open_tasks.get(network) is done:
+                    self._open_tasks.pop(network, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(clear)
+        return await asyncio.shield(task)
+
+    async def _open_shorts(self, *, index_only=False) -> dict:
         network = self.network
         reader = self._readers[network]
         block, shorts, borrows, longs = await collect(
