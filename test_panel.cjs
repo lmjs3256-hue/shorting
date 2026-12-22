@@ -374,6 +374,34 @@ test("六页方向、子网、地址联合筛选；保留开仓方向，筛选�
   assert(!calls.some(({ path }) => /preview|submit/.test(path)));
 });
 
+test("做多数量和 α 抵押按千用 K、按万用 W，悬停保留完整数量", async (t) => {
+  const { $, click, window } = await setup(t);
+  const fetch = window.fetch;
+  const rows = [
+    { ...long, netuid: 3, alpha: "275964.898586", collateral_alpha: "420230.004726", proceeds_tao: "4962" },
+    { ...long, netuid: 51, alpha: "6027.095021", collateral_alpha: "9999.996", proceeds_tao: "581" },
+    { ...long, netuid: 1, alpha: "999.5", collateral_alpha: "32.812748", proceeds_tao: "10" },
+    { ...row, netuid: 95, alpha: "30000", collateral_tao: "764.6", proceeds_tao: "247" },
+  ];
+  window.fetch = (path, options) => String(path).split("?")[0] === "/api/open-shorts"
+    ? { ok: true, text: async () => JSON.stringify({ ...status, rows }) }
+    : fetch(path, options);
+  await click("[data-nav=opens]");
+  await window.refresh();
+  for (let i = 0; i < 10; i++) await tick();
+  const cells = [...$("#opens").querySelectorAll("tr")].map(tr => [...tr.children].map(td => td.textContent.trim()));
+  const bySubnet = (id) => cells.find(cols => cols[2].startsWith(`${id} `) || cols[2] === String(id));
+  assert.equal(bySubnet(3)[5], "27.60W α");
+  assert.equal(bySubnet(3)[8], "42.02W α");
+  assert.equal(bySubnet(3) && [...$("#opens").querySelectorAll("tr")].find(tr => tr.children[2].textContent.trim().startsWith("3"))
+    .children[5].querySelector("span").title, "275,964.898586 α");
+  assert.equal(bySubnet(51)[5], "6.03K α");
+  assert.equal(bySubnet(51)[8], "1.00W α");
+  assert.equal(bySubnet(1)[5], "999.5 α");
+  assert.equal(bySubnet(1)[8], "32.812748 α");
+  assert.equal(bySubnet(95)[5], "30,000 α");
+});
+
 test("做多切换热键即撤销报价；最大额度不改输入；提交保留热键和抵押上限", async (t) => {
   const { $, click, input, calls } = await setup(t, false);
   await click("[data-nav=opens]");

@@ -123,6 +123,29 @@ function tao2(value) {
   return number.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+function compactAlpha(value, precision = 6) {
+  if (value === null || value === undefined || value === "") return "—";
+  const number = Number(value);
+  if (!Number.isFinite(number)) return escapeHtml(value);
+  const abs = Math.abs(number);
+  const thousands = Number((abs / 1000).toFixed(2));
+  if (abs >= 10000 || (abs >= 1000 && thousands >= 10)) {
+    return `${(number / 10000).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}W`;
+  }
+  if (abs >= 1000) {
+    return `${(number / 1000).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}K`;
+  }
+  return tao(value, precision);
+}
+
+function compactAlphaCell(value, precision = 6) {
+  const full = tao(value, precision);
+  if (full === "—") return "—";
+  const shown = compactAlpha(value, precision);
+  if (shown === full) return `${shown} α`;
+  return `<span title="${escapeHtml(full)} α">${shown} α</span>`;
+}
+
 function sizeText(number) {
   if (!Number.isFinite(number)) return "";
   const rounded = Math.round(number * 1e6) / 1e6;
@@ -714,7 +737,7 @@ function renderCloses() {
       <td>${sideNames[row.side] || "—"}</td>
       <td>${subnetPick(row.netuid, row.name)}</td>
       <td>${addressButton(row)}</td>
-      <td>${row.alpha ? `${tao(row.alpha)} α` : "—"}</td>
+      <td>${row.alpha ? (row.side === "long" ? compactAlphaCell(row.alpha) : `${tao(row.alpha)} α`) : "—"}</td>
       <td>${refundText(row)}</td>
       <td>${price5(row, "entry_price")}</td>
       <td>${price5(row, "close_price")}</td>
@@ -780,7 +803,7 @@ function renderMine() {
       <td>${subnetPick(row.netuid)}</td><td>#${row.opened_at}</td><td>${short ? `${tao(row.amount_alpha)} α` : `${tao(row.amount_tao)} τ`}</td>
       <td>${tao5(row.entry_price)}</td><td>${tao5(row.spot_price)}</td>
       <td>${tao2(short ? row.debt_value_tao : row.collateral_value_tao)}</td>
-      <td>${tao2(short ? row.collateral_tao : row.collateral_alpha)}${unit}</td>
+      <td>${short ? tao2(row.collateral_tao) : compactAlphaCell(row.collateral_alpha, 2)}</td>
       <td>${row.quote_error ? "报价失败" : tao2(short ? row.quote?.refund_tao : row.quote?.collateral_returned_alpha) + unit}</td>
       <td class="${cls(pnl)}">${tao2(pnl)}${pnl == null ? "" : unit}</td>
       <td>${row.overdue ? "已到期" : duration(row.seconds_left)}</td>
@@ -792,7 +815,7 @@ function renderMine() {
     <tr>
       <td class="c-index">${number}</td><td>${sideNames[row.side]}</td>
       <td>${subnetPick(row.netuid)}</td><td>${whenText(row)}</td><td>${closeMethods[row.method] || "其他"}</td>
-      <td>${tao(row.alpha)}</td><td>${price5(row, "entry_price")}</td><td>${price5(row, "close_price")}</td>
+      <td>${row.side === "long" && compactAlpha(row.alpha) !== tao(row.alpha) ? `<span title="${escapeHtml(tao(row.alpha))} α">${compactAlpha(row.alpha)}</span>` : (row.side === "long" ? compactAlpha(row.alpha) : tao(row.alpha))}</td><td>${price5(row, "entry_price")}</td><td>${price5(row, "close_price")}</td>
       <td>${refundText(row)}</td><td class="${cls(row.pnl_tao)}">${tao2(row.pnl_tao)}</td>
     </tr>`).join("") || `<tr><td colspan="10" class="empty">已索引范围内没有匹配的平仓记录。</td></tr>`;
 }
@@ -875,10 +898,10 @@ function renderOpens() {
       <td>${subnetPick(row.netuid, row.name)}</td>
       <td>${tao5(row.spot_price)}</td>
       <td>${addressButton(row)}</td>
-      <td>${row.alpha ? `${tao(row.alpha)} α` : "—"}</td>
+      <td>${row.alpha ? (row.side === "long" ? compactAlphaCell(row.alpha) : `${tao(row.alpha)} α`) : "—"}</td>
       <td>${tao2(row.proceeds_tao)}</td>
       <td>${tao5(row.entry_price)}</td>
-      <td>${row.side === "short" ? tao(row.collateral_tao) : `${tao(row.collateral_alpha)} α`}</td>
+      <td>${row.side === "short" ? tao(row.collateral_tao) : compactAlphaCell(row.collateral_alpha)}</td>
       <td>${tao(row.room_tao)}</td>
       <td class="${cls(row.pnl_tao)}">${tao2(row.pnl_tao)}</td>
       <td>${duration(row.seconds_ago)}前</td>
@@ -1331,7 +1354,7 @@ function positionRow(row) {
   const side = row.side === "short" ? "做空" : row.side === "borrow" ? "借贷" : "做多";
   const qty = row.side === "short" ? `${tao(row.amount_alpha)} α` : `${tao(row.amount_tao)} τ`;
   const exposure = row.side === "short" ? tao2(row.debt_value_tao) : tao2(row.collateral_value_tao);
-  const collateral = row.side === "short" ? tao(row.collateral_tao) : `${tao(row.collateral_alpha)} α`;
+  const collateral = row.side === "short" ? tao(row.collateral_tao) : compactAlphaCell(row.collateral_alpha);
   const refund = row.side === "short"
     ? tao(row.quote && row.quote.refund_tao)
     : `${tao(row.quote?.collateral_returned_alpha)} α`;
