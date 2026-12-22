@@ -53,7 +53,7 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
-APP_VERSION = "v59"
+APP_VERSION = "v60"
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
@@ -1327,7 +1327,9 @@ class LendingChain:
             amount = int(value["proceeds"])
             collateral = int(value["collateral"])
         else:
-            size = int(value.get("alpha_bought") or value.get("bought_alpha") or 0)
+            # 当前链上的做多仓位把从池中取出的 α 记在 lifted_alpha。
+            # 旧字段 alpha_bought / bought_alpha 仍优先读取。不用抵押 collateral，避免把质押抵押当成买入数量。
+            size = int(value.get("alpha_bought") or value.get("bought_alpha") or value.get("lifted_alpha") or 0)
             amount = int(value.get("lifted_tao") or 0)
             collateral = int(value.get("collateral") or 0)
         return {

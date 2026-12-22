@@ -84,6 +84,35 @@ class OpenShortTests(unittest.IsolatedAsyncioTestCase):
                 await self.chain._rooms(self.chain._readers["finney"], {3})
         self.individual.assert_not_awaited()
 
+    def test_long_position_uses_lifted_alpha_for_quantity(self):
+        self.chain._names = {"finney": {}}
+        self.chain.wallet = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address="me"))
+        value = {
+            "lifted_tao": 130_341_133_475,
+            "lifted_alpha": 26_719_762_771_272,
+            "collateral": 114_824_498_775_897,
+            "opened_at": 100,
+        }
+        row = self.chain._book_row("long", (1, "holder"), value, 110)
+        self.assertEqual(row["alpha"], format(Balance.from_rao(26_719_762_771_272, 1).decimal, "f"))
+        self.assertNotEqual(row["alpha"], format(Balance.from_rao(114_824_498_775_897, 1).decimal, "f"))
+        old = self.chain._book_row("long", (1, "holder"), {**value, "alpha_bought": 5_000_000_000}, 110)
+        self.assertEqual(old["alpha"], format(Balance.from_rao(5_000_000_000, 1).decimal, "f"))
+
+    def test_borrow_quantity_uses_lifted_alpha_and_short_keeps_q(self):
+        self.chain._names = {"finney": {}}
+        self.chain.wallet = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address="me"))
+        borrow = self.chain._book_row("borrow", (3, "holder"), {
+            "lifted_tao": 2_000_000_000, "lifted_alpha": 4_000_000_000,
+            "collateral": 9_000_000_000, "opened_at": 1,
+        }, 2)
+        self.assertEqual(borrow["alpha"], format(Balance.from_rao(4_000_000_000, 3).decimal, "f"))
+        short = self.chain._book_row("short", (3, "holder"), {
+            "q": 14_912_000_000, "proceeds": 249_884_062, "collateral": 761_622_090,
+            "lifted_alpha": 1, "opened_at": 1,
+        }, 2)
+        self.assertEqual(short["alpha"], format(Balance.from_rao(14_912_000_000, 3).decimal, "f"))
+
     async def test_overlapping_full_reads_share_one_query(self):
         started, release = asyncio.Event(), asyncio.Event()
         calls = 0
