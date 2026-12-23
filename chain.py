@@ -53,7 +53,9 @@ def _patch_lending_short_record() -> None:
 
 _patch_lending_short_record()
 
-APP_VERSION = "v61"
+APP_VERSION = "v62"
+# 整笔平空：链上最多付 报价 × (1 + 偏差)。报价已含本单对价格的影响。
+CLOSE_SHORT_TOLERANCE = 0.005
 DEFAULT_WALLET = "test1"
 SIDES = ("short", "borrow", "long")
 # 兼容旧 import；运行时以当前选中钱包为准。
@@ -570,7 +572,7 @@ def _intent(side: str, action: str, netuid: int, amount: str | None, hotkey: str
         raise BittensorError("方向只能是做空、借贷或做多。")
     if action == "close":
         if side == "short":
-            return CloseShort(netuid=netuid, rate_tolerance=tolerance)
+            return CloseShort(netuid=netuid, rate_tolerance=CLOSE_SHORT_TOLERANCE)
         if side == "borrow":
             return CloseLong(netuid=netuid)
         return CloseBuyLong(netuid=netuid)
@@ -1687,7 +1689,7 @@ class LendingChain:
             self._close_quote = None
             wallet = self.wallet
             await self._check_short(network, wallet, address, netuid, opened_at, amount_alpha)
-            intent = CloseShort(netuid=netuid, rate_tolerance=0.05)
+            intent = CloseShort(netuid=netuid, rate_tolerance=CLOSE_SHORT_TOLERANCE)
             plan = await self.write.plan(intent, wallet, shielded=True)
             if network != self.network or wallet is not self.wallet:
                 raise BittensorError("网络或钱包已变更，请刷新空单。")
@@ -1714,7 +1716,7 @@ class LendingChain:
             await self._check_short(q.network, q.wallet, q.address, q.netuid, q.opened_at, q.amount_alpha)
             if time.monotonic() >= q.expires:
                 raise BittensorError("平仓报价已失效，请重新报价。")
-            intent = CloseShort(netuid=q.netuid, rate_tolerance=0.05)
+            intent = CloseShort(netuid=q.netuid, rate_tolerance=CLOSE_SHORT_TOLERANCE)
             return await self._execute("short", "close", q.netuid, intent, q.preview, authorization)
 
     async def quick_short_preview(

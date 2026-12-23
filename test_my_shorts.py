@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import journal
-from chain import BittensorError, CloseShort, LendingChain
+from chain import BittensorError, CloseShort, LendingChain, _intent
 from rpc_reads import BackgroundReads
 
 
@@ -89,6 +89,10 @@ class MyShortsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(call.kwargs["shielded"])
         self.assertIsInstance(call.args[0], CloseShort)
         self.assertEqual(call.args[0].netuid, 28)
+        self.assertEqual(call.args[0].rate_tolerance, 0.005)
+        self.assertEqual(self.client.plan.await_args.args[0].rate_tolerance, 0.005)
+        # 交易面板的平空走另一条路径，传进来的 5% 不生效。
+        self.assertEqual(_intent("short", "close", 28, None, "", 0.05).rate_tolerance, 0.005)
         self.assertIs(call.args[1], self.chain.wallet)
         self.assertEqual(journal.history("test")[0]["action"], "close")
         self.assertEqual(journal.history("test")[0]["coldkey"], "alice")
